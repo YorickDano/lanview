@@ -190,6 +190,8 @@ pub enum ClientMessage {
     },
     SetTransport {
         mode: TransportMode,
+        #[serde(default)]
+        reason: Option<String>,
     },
     Ping {
         client_ts: u64,
@@ -264,7 +266,8 @@ mod tests {
         assert_eq!(
             transport,
             ClientMessage::SetTransport {
-                mode: TransportMode::Webrtc
+                mode: TransportMode::Webrtc,
+                reason: None,
             }
         );
 

@@ -262,7 +262,7 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
                                             }
                                         }
                                     }
-                                    ClientMessage::SetTransport { mode } => {
+                                    ClientMessage::SetTransport { mode, reason } => {
                                         match mode {
                                             TransportMode::Jpeg => {
                                                 drop(active_webrtc.take());
@@ -270,6 +270,9 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
                                                 last_sent_frame_id = 0;
                                                 guard.set_transport(TransportMode::Jpeg);
                                                 hub.request_keyframe();
+                                                if let Some(ref why) = reason {
+                                                    println!("[!] Viewer switched to JPEG: {why}");
+                                                }
                                             }
                                             TransportMode::Webrtc => {
                                                 if hub.webrtc_enabled() {

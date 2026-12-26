@@ -8,7 +8,7 @@
     sharp: { max_height: 1080, quality: 85 },
   };
   const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 5000];
-  const WEBRTC_CONNECT_TIMEOUT_MS = 5000;
+  const WEBRTC_CONNECT_TIMEOUT_MS = 7000;
 
   // DOM elements
   const pinScreen = document.getElementById('pin-screen');
@@ -239,7 +239,7 @@
     activeTransport = 'jpeg';
     updateTransportButton();
     syncMediaVisibility();
-    sendControl({ type: 'set_transport', mode: 'jpeg' });
+    sendControl({ type: 'set_transport', mode: 'jpeg', reason: reason || undefined });
     if (reason) {
       console.warn('[lanview]', reason);
     }
@@ -319,8 +319,15 @@
       sendControl({ type: 'webrtc_offer', sdp: peer.localDescription.sdp });
 
       webrtcFallbackTimer = setTimeout(() => {
-        if (pc === peer && peer.connectionState !== 'connected' && peer.iceConnectionState !== 'connected') {
-          activateJpegFallback('WebRTC timeout (UDP blocked?); switched to JPEG');
+        if (
+          pc === peer &&
+          peer.connectionState !== 'connected' &&
+          peer.iceConnectionState !== 'connected' &&
+          peer.iceConnectionState !== 'completed'
+        ) {
+          activateJpegFallback(
+            `WebRTC timeout (ice=${peer.iceConnectionState}, conn=${peer.connectionState}, sig=${peer.signalingState})`
+          );
         }
       }, WEBRTC_CONNECT_TIMEOUT_MS);
     } catch (err) {
