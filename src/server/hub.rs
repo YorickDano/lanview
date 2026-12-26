@@ -1,0 +1,547 @@
+use std::net::IpAddr;
+use std::sync::atomic::{AtomicU64, Ordering};
+use std::sync::{Arc, Condvar, Mutex};
+use std::time::Instant;
+
+use tokio::sync::{broadcast, watch};
+use tracing::info;
+
+use crate::capture::CaptureTarget;
+use crate::encode::{EncodedFrame, PipelineConfig};
+use crate::protocol::{HostState, MonitorInfo, PROTOCOL_VERSION, ServerMessage, StreamMode};
+
+#[derive(Debug, Clone)]
+pub struct CaptureDesiredState {
+    pub active_viewers: usize,
+    pub paused: bool,
+    pub shutdown: bool,
+    pub config: PipelineConfig,
+    pub target: CaptureTarget,
+    pub config_version: u64,
+    pub target_version: u64,
+    pub keyframe_version: u64,
+}
+
+impl CaptureDesiredState {
+    pub fn should_capture(&self) -> bool {
+        !self.shutdown && !self.paused && self.active_viewers > 0
+    }
+}
+
+#[derive(Debug, Clone)]
+pub struct StreamSnapshot {
+    pub monitors: Vec<MonitorInfo>,
+    pub active_monitor_id: usize,
+    pub output_width: u32,
+    pub output_height: u32,
+    pub host_state: HostState,
+    pub host_message: Option<String>,
+    pub server_fps: f32,
+    pub window_mode: bool,
+}
+
+pub struct Hub {
+    max_clients: usize,
+    desired: Mutex<CaptureDesiredState>,
+    wake_cvar: Condvar,
+    snapshot: Mutex<StreamSnapshot>,
+    frame_tx: watch::Sender<Option<Arc<EncodedFrame>>>,
+    control_tx: broadcast::Sender<ServerMessage>,
+    kick_tx: watch::Sender<u64>,
+    shutdown_tx: watch::Sender<bool>,
+    kick_seq: AtomicU64,
+}
+
+impl Hub {
+    pub fn new(
+        max_clients: usize,
+        initial_config: PipelineConfig,
+        initial_target: CaptureTarget,
+        initial_monitors: Vec<MonitorInfo>,
+    ) -> Arc<Self> {
+        let window_mode = matches!(initial_target, CaptureTarget::Window(_));
+        let active_monitor_id = match initial_target {
+            CaptureTarget::Monitor(id) => id,
+            CaptureTarget::Window(_) => 0,
+        };
+        let (output_width, output_height) = initial_monitors
+            .get(active_monitor_id)
+            .map(|m| {
+                crate::encode::fit_dimensions(
+                    m.width,
+                    m.height,
+                    initial_config.max_width,
+                    initial_config.max_height,
+                )
+            })
+            .unwrap_or((1280, 720));
+
+        let (frame_tx, _) = watch::channel(None);
+        let (control_tx, _) = broadcast::channel(64);
+        let (kick_tx, _) = watch::channel(0u64);
+        let (shutdown_tx, _) = watch::channel(false);
+
+        Arc::new(Self {
+            max_clients: max_clients.max(1),
+            desired: Mutex::new(CaptureDesiredState {
+                active_viewers: 0,
+                paused: false,
+                shutdown: false,
+                config: initial_config,
+                target: initial_target,
+                config_version: 1,
+                target_version: 1,
+                keyframe_version: 1,
+            }),
+            wake_cvar: Condvar::new(),
+            snapshot: Mutex::new(StreamSnapshot {
+                monitors: initial_monitors,
+                active_monitor_id,
+                output_width,
+                output_height,
+                host_state: HostState::Active,
+                host_message: None,
+                server_fps: 0.0,
+                window_mode,
+            }),
+            frame_tx,
+            control_tx,
+            kick_tx,
+            shutdown_tx,
+            kick_seq: AtomicU64::new(0),
+        })
+    }
+
+    pub fn max_clients(&self) -> usize {
+        self.max_clients
+    }
+
+    /// Atomically reserves a viewer slot or returns the current active count if full.
+    pub fn try_acquire_viewer(
+        self: &Arc<Self>,
+        peer_ip: IpAddr,
+        user_agent: String,
+    ) -> Result<ViewerGuard, usize> {
+        let mut st = self.desired.lock().unwrap();
+        if st.shutdown || st.active_viewers >= self.max_clients {
+            return Err(st.active_viewers);
+        }
+        st.active_viewers += 1;
+        st.keyframe_version = st.keyframe_version.wrapping_add(1);
+        let active = st.active_viewers;
+        drop(st);
+        self.wake_cvar.notify_all();
+
+        let short_ua = shorten_ua(&user_agent);
+        println!(
+            "[+] Connected: {peer_ip} ({active}/{} active) [{short_ua}]",
+            self.max_clients
+        );
+        info!(%peer_ip, active, max = self.max_clients, "viewer connected");
+
+        Ok(ViewerGuard {
+            hub: Arc::clone(self),
+            peer_ip,
+        })
+    }
+
+    fn release_viewer(&self, peer_ip: IpAddr) {
+        let mut st = self.desired.lock().unwrap();
+        st.active_viewers = st.active_viewers.saturating_sub(1);
+        let active = st.active_viewers;
+        drop(st);
+        self.wake_cvar.notify_all();
+
+        println!(
+            "[-] Disconnected: {peer_ip} ({active}/{} active)",
+            self.max_clients
+        );
+        info!(%peer_ip, active, max = self.max_clients, "viewer disconnected");
+    }
+
+    pub fn subscribe_frames(&self) -> watch::Receiver<Option<Arc<EncodedFrame>>> {
+        self.frame_tx.subscribe()
+    }
+
+    pub fn subscribe_control(&self) -> broadcast::Receiver<ServerMessage> {
+        self.control_tx.subscribe()
+    }
+
+    pub fn subscribe_kick(&self) -> watch::Receiver<u64> {
+        self.kick_tx.subscribe()
+    }
+
+    pub fn subscribe_shutdown(&self) -> watch::Receiver<bool> {
+        self.shutdown_tx.subscribe()
+    }
+
+    pub fn publish_frame(&self, frame: Arc<EncodedFrame>, server_fps: f32) {
+        let dims_changed = {
+            let mut snap = self.snapshot.lock().unwrap();
+            snap.server_fps = server_fps;
+            if snap.output_width != frame.width || snap.output_height != frame.height {
+                snap.output_width = frame.width;
+                snap.output_height = frame.height;
+                true
+            } else {
+                false
+            }
+        };
+
+        let _ = self.frame_tx.send(Some(frame));
+
+        if dims_changed {
+            let meta = self.stream_meta_message();
+            let _ = self.control_tx.send(meta);
+        }
+    }
+
+    pub fn clear_cached_frame(&self) {
+        let _ = self.frame_tx.send(None);
+    }
+
+    pub fn update_monitors(&self, monitors: Vec<MonitorInfo>, active_monitor_id: usize) {
+        let meta = {
+            let mut snap = self.snapshot.lock().unwrap();
+            snap.monitors = monitors;
+            snap.active_monitor_id = active_monitor_id;
+            Self::build_meta(&snap)
+        };
+        let _ = self.control_tx.send(meta);
+    }
+
+    pub fn set_host_status(&self, state: HostState, message: Option<String>) {
+        {
+            let mut snap = self.snapshot.lock().unwrap();
+            if snap.host_state == state && snap.host_message == message {
+                return;
+            }
+            snap.host_state = state;
+            snap.host_message = message.clone();
+            if state != HostState::Active {
+                snap.server_fps = 0.0;
+            }
+        }
+        let _ = self
+            .control_tx
+            .send(ServerMessage::HostStatus { state, message });
+    }
+
+    pub fn stream_meta_message(&self) -> ServerMessage {
+        let snap = self.snapshot.lock().unwrap();
+        Self::build_meta(&snap)
+    }
+
+    pub fn host_status_message(&self) -> ServerMessage {
+        let snap = self.snapshot.lock().unwrap();
+        ServerMessage::HostStatus {
+            state: snap.host_state,
+            message: snap.host_message.clone(),
+        }
+    }
+
+    pub fn current_telemetry(&self) -> (f32, u8) {
+        let fps = self.snapshot.lock().unwrap().server_fps;
+        let quality = self.desired.lock().unwrap().config.quality;
+        (fps, quality)
+    }
+
+    pub fn current_config(&self) -> PipelineConfig {
+        self.desired.lock().unwrap().config
+    }
+
+    #[cfg(test)]
+    pub fn desired_state(&self) -> CaptureDesiredState {
+        self.desired.lock().unwrap().clone()
+    }
+
+    /// Blocks the capture OS thread until capture should start or shutdown is requested.
+    pub fn wait_until_active_or_shutdown(&self) -> CaptureDesiredState {
+        let mut st = self.desired.lock().unwrap();
+        while !st.should_capture() && !st.shutdown {
+            st = self.wake_cvar.wait(st).unwrap();
+        }
+        st.clone()
+    }
+
+    /// Waits up to `timeout` for a control change (pause, disconnect, monitor switch, shutdown).
+    pub fn wait_for_change_timeout(&self, timeout: std::time::Duration) -> CaptureDesiredState {
+        let st = self.desired.lock().unwrap();
+        let (st, _) = self.wake_cvar.wait_timeout(st, timeout).unwrap();
+        st.clone()
+    }
+
+    /// Applies client-requested pipeline settings (`SetConfig`).
+    pub fn apply_client_config(
+        &self,
+        max_height: Option<u32>,
+        max_fps: Option<u32>,
+        quality: Option<u8>,
+        monitor_id: Option<usize>,
+    ) -> Result<(), String> {
+        if let Some(h) = max_height
+            && !(240..=2160).contains(&h)
+        {
+            return Err(format!("max_height must be in 240..=2160, got {h}"));
+        }
+        if let Some(fps) = max_fps
+            && !(1..=60).contains(&fps)
+        {
+            return Err(format!("max_fps must be in 1..=60, got {fps}"));
+        }
+        if let Some(q) = quality
+            && !(10..=95).contains(&q)
+        {
+            return Err(format!("quality must be in 10..=95, got {q}"));
+        }
+
+        let monitor_switch = if let Some(mid) = monitor_id {
+            let snap = self.snapshot.lock().unwrap();
+            if snap.window_mode {
+                return Err("monitor switching is disabled in --window mode".to_string());
+            }
+            if !snap.monitors.is_empty() && mid >= snap.monitors.len() {
+                return Err(format!("invalid monitor_id {mid}"));
+            }
+            Some(mid)
+        } else {
+            None
+        };
+
+        let mut st = self.desired.lock().unwrap();
+        let mut changed = false;
+
+        if let Some(h) = max_height
+            && st.config.max_height != h
+        {
+            st.config.max_height = h;
+            // Keep width bound proportional for 16:9 / ultrawide when user picks Sharp (1080p).
+            st.config.max_width = st.config.max_width.max((h * 16 / 9).min(3840));
+            changed = true;
+        }
+        if let Some(fps) = max_fps
+            && st.config.max_fps != fps
+        {
+            st.config.max_fps = fps;
+            changed = true;
+        }
+        if let Some(q) = quality
+            && st.config.quality != q
+        {
+            st.config.quality = q;
+            changed = true;
+        }
+        if changed {
+            st.config_version = st.config_version.wrapping_add(1);
+        }
+
+        if let Some(mid) = monitor_switch
+            && st.target != CaptureTarget::Monitor(mid)
+        {
+            st.target = CaptureTarget::Monitor(mid);
+            st.target_version = st.target_version.wrapping_add(1);
+            st.keyframe_version = st.keyframe_version.wrapping_add(1);
+            drop(st);
+            {
+                let mut snap = self.snapshot.lock().unwrap();
+                snap.active_monitor_id = mid;
+            }
+            self.wake_cvar.notify_all();
+            let _ = self.control_tx.send(self.stream_meta_message());
+            return Ok(());
+        }
+
+        drop(st);
+        if changed {
+            self.wake_cvar.notify_all();
+        }
+        Ok(())
+    }
+
+    /// Applies adaptive quality/FPS adjustment without touching target monitor or resolution.
+    pub fn apply_adaptive_quality(&self, quality: u8, max_fps: u32) {
+        let mut st = self.desired.lock().unwrap();
+        let q = quality.clamp(10, 95);
+        let fps = max_fps.clamp(1, 60);
+        if st.config.quality != q || st.config.max_fps != fps {
+            st.config.quality = q;
+            st.config.max_fps = fps;
+            st.config_version = st.config_version.wrapping_add(1);
+            drop(st);
+            self.wake_cvar.notify_all();
+        }
+    }
+
+    /// Toggles host pause state (`p` hotkey). Returns the new paused flag.
+    pub fn toggle_pause(&self) -> bool {
+        let paused = {
+            let mut st = self.desired.lock().unwrap();
+            st.paused = !st.paused;
+            if !st.paused {
+                st.keyframe_version = st.keyframe_version.wrapping_add(1);
+            }
+            st.paused
+        };
+        if paused {
+            self.clear_cached_frame();
+            self.set_host_status(
+                HostState::Paused,
+                Some("Stream paused by host".to_string()),
+            );
+        } else {
+            self.set_host_status(HostState::Active, None);
+        }
+        self.wake_cvar.notify_all();
+        paused
+    }
+
+    /// Kicks all connected viewers (`k` hotkey).
+    pub fn kick_all(&self) {
+        let next = self.kick_seq.fetch_add(1, Ordering::SeqCst) + 1;
+        let _ = self.kick_tx.send(next);
+        self.clear_cached_frame();
+    }
+
+    /// Signals graceful shutdown across all WebSockets and the capture thread (`q` / Ctrl+C).
+    pub fn trigger_shutdown(&self) {
+        {
+            let mut st = self.desired.lock().unwrap();
+            st.shutdown = true;
+        }
+        let _ = self.shutdown_tx.send(true);
+        self.wake_cvar.notify_all();
+    }
+
+    pub fn is_shutdown(&self) -> bool {
+        self.desired.lock().unwrap().shutdown
+    }
+
+    /// Sleeps up to `dur` on the capture thread, waking early if shutdown or idle happens.
+    pub fn sleep_interruptible(&self, dur: std::time::Duration) {
+        let deadline = Instant::now() + dur;
+        let mut st = self.desired.lock().unwrap();
+        while !st.shutdown && st.should_capture() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (new_st, res) = self.wake_cvar.wait_timeout(st, deadline - now).unwrap();
+            st = new_st;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    fn build_meta(snap: &StreamSnapshot) -> ServerMessage {
+        ServerMessage::StreamMeta {
+            protocol_version: PROTOCOL_VERSION,
+            mode: StreamMode::ViewOnly,
+            active_monitor_id: snap.active_monitor_id,
+            width: snap.output_width,
+            height: snap.output_height,
+            monitors: snap.monitors.clone(),
+        }
+    }
+}
+
+pub struct ViewerGuard {
+    hub: Arc<Hub>,
+    peer_ip: IpAddr,
+}
+
+impl Drop for ViewerGuard {
+    fn drop(&mut self) {
+        self.hub.release_viewer(self.peer_ip);
+    }
+}
+
+fn shorten_ua(ua: &str) -> String {
+    let trimmed = ua.trim();
+    if trimmed.is_empty() {
+        return "unknown".to_string();
+    }
+    if trimmed.contains("iPhone") {
+        "iPhone Safari".to_string()
+    } else if trimmed.contains("iPad") {
+        "iPad Safari".to_string()
+    } else if trimmed.contains("Android") {
+        "Android Browser".to_string()
+    } else if trimmed.len() > 36 {
+        format!("{}...", &trimmed[..36])
+    } else {
+        trimmed.to_string()
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+    use std::net::Ipv4Addr;
+
+    fn test_hub(max_clients: usize) -> Arc<Hub> {
+        Hub::new(
+            max_clients,
+            PipelineConfig {
+                max_width: 1920,
+                max_height: 720,
+                quality: 75,
+                max_fps: 30,
+            },
+            CaptureTarget::Monitor(0),
+            vec![MonitorInfo {
+                id: 0,
+                name: "Primary".into(),
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+            }],
+        )
+    }
+
+    #[test]
+    fn watch_channel_drops_stale_frames_for_slow_consumer() {
+        let hub = test_hub(2);
+        let mut rx = hub.subscribe_frames();
+
+        for id in 1..=10u32 {
+            let frame = Arc::new(EncodedFrame {
+                frame_id: id,
+                width: 1280,
+                height: 720,
+                wire_bytes: Arc::from([0u8; 20].as_slice()),
+                payload_len: 6,
+            });
+            hub.publish_frame(frame, 30.0);
+        }
+
+        // Slow consumer only reads once and must receive the newest frame (10), skipping 1..=9.
+        let latest = rx
+            .borrow_and_update()
+            .clone()
+            .expect("latest frame present");
+        assert_eq!(latest.frame_id, 10);
+    }
+
+    #[test]
+    fn viewer_cap_enforced_and_released_on_drop() {
+        let hub = test_hub(1);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 15));
+
+        assert!(!hub.desired_state().should_capture());
+
+        let guard = hub
+            .try_acquire_viewer(ip, "iPhone".into())
+            .expect("first viewer allowed");
+        assert!(hub.desired_state().should_capture());
+
+        // Second viewer blocked while cap = 1.
+        assert_eq!(hub.try_acquire_viewer(ip, "Android".into()).err(), Some(1));
+
+        drop(guard);
+        assert!(!hub.desired_state().should_capture());
+
+        // Slot is free again after drop.
+        assert!(hub.try_acquire_viewer(ip, "Android".into()).is_ok());
+    }
+}

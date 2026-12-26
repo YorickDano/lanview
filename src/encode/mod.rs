@@ -46,8 +46,6 @@ pub struct EncodedFrame {
     pub frame_id: u32,
     pub width: u32,
     pub height: u32,
-    pub codec: Codec,
-    pub timestamp_ms: u64,
     /// Complete binary wire frame (14-byte header + encoded payload) shared zero-copy across viewers.
     pub wire_bytes: Arc<[u8]>,
     /// Raw encoded payload length (excluding the 14-byte wire header).
@@ -223,8 +221,6 @@ impl<E: VideoEncoder> FramePipeline<E> {
             frame_id,
             width: dst_w,
             height: dst_h,
-            codec: self.encoder.codec(),
-            timestamp_ms,
             wire_bytes: Arc::from(self.wire_scratch.as_slice()),
             payload_len: self.encoded_payload.len(),
         });
@@ -273,7 +269,7 @@ mod tests {
         };
 
         let mut buf = vec![0u8; 640 * 360 * 4];
-        for (i, px) in buf.chunks_exact_mut(4).enumerate() {
+        for (i, px) in buf.as_chunks_mut::<4>().0.iter_mut().enumerate() {
             px[0] = (i % 256) as u8;
             px[1] = ((i / 640) % 256) as u8;
             px[2] = 180;

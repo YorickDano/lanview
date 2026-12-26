@@ -1,0 +1,77 @@
+<!doctype html>
+<html lang="en">
+<head>
+  <meta charset="utf-8" />
+  <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="apple-mobile-web-app-capable" content="yes" />
+  <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
+  <title>lanview</title>
+  <link rel="stylesheet" href="/style.css" />
+</head>
+<body>
+  <main id="pin-screen" class="screen hidden" aria-label="PIN Authentication">
+    <div class="pin-card">
+      <div class="brand">lanview</div>
+      <p class="subtitle">Enter the 6-digit PIN shown in the host terminal</p>
+      <form id="pin-form" autocomplete="off">
+        <input
+          id="pin-input"
+          type="text"
+          inputmode="numeric"
+          pattern="[0-9]*"
+          maxlength="6"
+          placeholder="000000"
+          autocomplete="one-time-code"
+          aria-label="6-digit PIN"
+          required
+        />
+        <button id="pin-submit" type="submit">Connect</button>
+      </form>
+      <p id="pin-error" class="pin-error hidden" role="alert"></p>
+    </div>
+  </main>
+
+  <main id="viewer-screen" class="screen hidden" aria-label="Live Screen Viewer">
+    <div id="viewport">
+      <canvas id="screen"></canvas>
+    </div>
+
+    <div id="status-overlay" class="status-overlay hidden" role="status">
+      <div class="status-pill">
+        <span id="status-spinner" class="spinner"></span>
+        <span id="status-text">Connecting...</span>
+      </div>
+    </div>
+
+    <div id="hud" class="hud">
+      <div class="hud-top">
+        <div class="telemetry">
+          <span id="conn-dot" class="dot dot-connecting"></span>
+          <span id="stats-text">Connecting...</span>
+        </div>
+        <div class="hud-top-actions">
+          <button id="btn-reset-zoom" class="hud-btn hidden" type="button">1x</button>
+          <button id="btn-hide-hud" class="hud-btn" type="button" aria-label="Hide controls">Hide</button>
+        </div>
+      </div>
+
+      <div class="hud-bottom">
+        <div class="control-group" role="group" aria-label="Quality preset">
+          <button class="seg-btn" data-preset="low" type="button">Low</button>
+          <button class="seg-btn active" data-preset="balanced" type="button">Balanced</button>
+          <button class="seg-btn" data-preset="sharp" type="button">Sharp</button>
+        </div>
+
+        <div class="control-group" role="group" aria-label="Max FPS">
+          <button class="seg-btn" data-fps="15" type="button">15 fps</button>
+          <button class="seg-btn active" data-fps="30" type="button">30 fps</button>
+        </div>
+
+        <select id="monitor-select" class="monitor-select hidden" aria-label="Select monitor"></select>
+      </div>
+    </div>
+  </main>
+
+  <script src="/app.js"></script>
+</body>
+</html>

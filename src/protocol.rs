@@ -26,6 +26,7 @@ impl TryFrom<u8> for Codec {
 }
 
 #[derive(Debug, Error, PartialEq, Eq)]
+#[cfg_attr(not(test), allow(dead_code))]
 pub enum ProtocolError {
     #[error("binary frame too short: expected at least {BINARY_HEADER_LEN} bytes, got {0}")]
     FrameTooShort(usize),
@@ -60,6 +61,7 @@ impl BinaryFrameHeader {
         dst[6..14].copy_from_slice(&self.timestamp_ms.to_be_bytes());
     }
 
+    #[cfg_attr(not(test), allow(dead_code))]
     pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), ProtocolError> {
         if bytes.len() < BINARY_HEADER_LEN {
             return Err(ProtocolError::FrameTooShort(bytes.len()));

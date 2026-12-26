@@ -133,10 +133,10 @@ fn find_window_by_substring(needle: &str) -> Result<Window> {
         if !win.is_valid() {
             continue;
         }
-        if let Ok(title) = win.title() {
-            if title.to_lowercase().contains(&needle_lower) {
-                return Ok(win);
-            }
+        if let Ok(title) = win.title()
+            && title.to_lowercase().contains(&needle_lower)
+        {
+            return Ok(win);
         }
     }
     Err(anyhow!("no visible window found with title containing \"{needle}\""))
