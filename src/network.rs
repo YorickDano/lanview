@@ -127,6 +127,7 @@ pub fn print_startup_banner(
     qr_token: &str,
     max_clients: u16,
     target_desc: &str,
+    transport_desc: &str,
 ) {
     let base_url = format!("http://{}:{port}", discovery.primary);
     let qr_url = format!("{base_url}/?t={qr_token}");
@@ -134,12 +135,13 @@ pub fn print_startup_banner(
 
     println!();
     println!("============================================================");
-    println!("  lanview — LAN Screen Streaming Server (View-Only MVP)");
+    println!("  lanview — LAN Screen Streaming Server (View-Only)");
     println!("============================================================");
     println!("{qr}");
     println!("  URL:         {base_url}");
     println!("  Manual PIN:  {pin}");
     println!("  Target:      {target_desc}");
+    println!("  Transport:   {transport_desc}");
     println!("  Max viewers: {max_clients}");
 
     let alts: Vec<String> = discovery

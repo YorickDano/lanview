@@ -8,6 +8,7 @@
     sharp: { max_height: 1080, quality: 85 },
   };
   const RECONNECT_DELAYS_MS = [1000, 2000, 4000, 5000];
+  const WEBRTC_CONNECT_TIMEOUT_MS = 5000;
 
   // DOM elements
   const pinScreen = document.getElementById('pin-screen');
@@ -18,6 +19,7 @@
 
   const viewerScreen = document.getElementById('viewer-screen');
   const viewport = document.getElementById('viewport');
+  const videoEl = document.getElementById('video');
   const canvas = document.getElementById('screen');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
 
@@ -28,21 +30,29 @@
   const hud = document.getElementById('hud');
   const connDot = document.getElementById('conn-dot');
   const statsText = document.getElementById('stats-text');
+  const btnTransport = document.getElementById('btn-transport');
   const btnResetZoom = document.getElementById('btn-reset-zoom');
   const btnHideHud = document.getElementById('btn-hide-hud');
   const monitorSelect = document.getElementById('monitor-select');
   const presetBtns = Array.from(document.querySelectorAll('[data-preset]'));
   const fpsBtns = Array.from(document.querySelectorAll('[data-fps]'));
 
-  // Connection & streaming state
+  // Connection & transport state
   let ws = null;
+  let pc = null;
+  let webrtcFallbackTimer = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let pingTimer = null;
   let shouldReconnect = true;
   let wakeLock = null;
 
-  // Frame decoding pipeline (latest-frame-only, zero GPU leak)
+  let serverWebrtcEnabled = false;
+  let preferredTransport = 'webrtc'; // 'webrtc' | 'jpeg'
+  let activeTransport = 'jpeg';      // 'webrtc' | 'jpeg'
+  let hostBlanked = false;
+
+  // JPEG decoding pipeline (latest-frame-only, zero GPU leak)
   let decoding = false;
   let pendingFrame = null;
 
@@ -50,13 +60,15 @@
   let frameCountWindow = 0;
   let bytesWindow = 0;
   let lastStatSample = performance.now();
+  let lastRtcBytes = 0;
+  let lastRtcStatsTime = performance.now();
   let clientFps = 0;
   let kbps = 0;
   let rttMs = null;
   let streamWidth = 0;
   let streamHeight = 0;
   let currentQuality = 75;
-  let currentFpsCap = 30;
+  let currentFpsCap = 60;
   let currentPreset = 'balanced';
 
   // Zoom & pan state
@@ -104,6 +116,30 @@
     );
   }
 
+  function syncMediaVisibility() {
+    if (hostBlanked) {
+      videoEl.classList.add('hidden');
+      canvas.classList.add('hidden');
+      return;
+    }
+    if (activeTransport === 'webrtc') {
+      canvas.classList.add('hidden');
+      videoEl.classList.remove('hidden');
+    } else {
+      videoEl.classList.add('hidden');
+      canvas.classList.remove('hidden');
+    }
+  }
+
+  function updateTransportButton() {
+    if (!serverWebrtcEnabled) {
+      btnTransport.classList.add('hidden');
+      return;
+    }
+    btnTransport.classList.remove('hidden');
+    btnTransport.textContent = activeTransport === 'webrtc' ? 'H.264' : 'JPEG';
+  }
+
   function clearCanvas() {
     if (canvas.width > 0 && canvas.height > 0) {
       ctx.fillStyle = '#000';
@@ -112,17 +148,53 @@
   }
 
   function updateTelemetryUi() {
-    const parts = [`${clientFps} fps`];
+    const tag = activeTransport === 'webrtc' ? 'H.264' : 'JPEG';
+    const parts = [tag, `${clientFps} fps`];
     if (rttMs !== null) parts.push(`${Math.round(rttMs)} ms`);
     parts.push(`${kbps} KB/s`);
     if (streamWidth > 0 && streamHeight > 0) {
       parts.push(`${streamWidth}x${streamHeight}`);
     }
-    parts.push(`Q${currentQuality}`);
     statsText.textContent = parts.join(' | ');
   }
 
-  setInterval(() => {
+  setInterval(async () => {
+    if (!ws || ws.readyState !== WebSocket.OPEN) return;
+
+    if (activeTransport === 'webrtc' && pc && pc.connectionState === 'connected') {
+      try {
+        const stats = await pc.getStats();
+        const now = performance.now();
+        const dt = Math.max(0.2, (now - lastRtcStatsTime) / 1000);
+        stats.forEach((report) => {
+          if (report.type === 'inbound-rtp' && report.kind === 'video') {
+            if (typeof report.framesPerSecond === 'number') {
+              clientFps = Math.round(report.framesPerSecond);
+            }
+            if (typeof report.bytesReceived === 'number') {
+              if (lastRtcBytes > 0 && report.bytesReceived >= lastRtcBytes) {
+                kbps = Math.round(((report.bytesReceived - lastRtcBytes) / 1024) / dt);
+              }
+              lastRtcBytes = report.bytesReceived;
+              lastRtcStatsTime = now;
+            }
+            if (report.frameWidth > 0 && report.frameHeight > 0) {
+              streamWidth = report.frameWidth;
+              streamHeight = report.frameHeight;
+            }
+          } else if (report.type === 'candidate-pair' && report.state === 'succeeded') {
+            if (typeof report.currentRoundTripTime === 'number') {
+              rttMs = report.currentRoundTripTime * 1000;
+            }
+          }
+        });
+        updateTelemetryUi();
+        return;
+      } catch (_) {
+        // Fallback to standard counters
+      }
+    }
+
     const now = performance.now();
     const dt = (now - lastStatSample) / 1000;
     if (dt >= 0.5) {
@@ -131,21 +203,128 @@
       frameCountWindow = 0;
       bytesWindow = 0;
       lastStatSample = now;
-      if (ws && ws.readyState === WebSocket.OPEN) {
-        updateTelemetryUi();
-      }
+      updateTelemetryUi();
     }
   }, 1000);
 
-  // --- Wake Lock (silently ignored on plain HTTP when browser requires HTTPS) ---
+  // --- Wake Lock ---
   async function requestWakeLock() {
     if (!('wakeLock' in navigator) || document.visibilityState !== 'visible') return;
     try {
       if (wakeLock) return;
       wakeLock = await navigator.wakeLock.request('screen');
       wakeLock.addEventListener('release', () => { wakeLock = null; });
-    } catch (_) {
-      // Expected on some mobile browsers over plain HTTP.
+    } catch (_) {}
+  }
+
+  // --- WebRTC H.264 Transport ---
+  function closeWebRtc() {
+    if (webrtcFallbackTimer) {
+      clearTimeout(webrtcFallbackTimer);
+      webrtcFallbackTimer = null;
+    }
+    if (pc) {
+      pc.ontrack = null;
+      pc.oniceconnectionstatechange = null;
+      pc.onconnectionstatechange = null;
+      try { pc.close(); } catch (_) {}
+      pc = null;
+    }
+    videoEl.srcObject = null;
+    lastRtcBytes = 0;
+  }
+
+  function activateJpegFallback(reason) {
+    closeWebRtc();
+    activeTransport = 'jpeg';
+    updateTransportButton();
+    syncMediaVisibility();
+    sendControl({ type: 'set_transport', mode: 'jpeg' });
+    if (reason) {
+      console.warn('[lanview]', reason);
+    }
+    if (!hostBlanked) {
+      setConnDot('live');
+      setStatusOverlay(false);
+    }
+    updateTelemetryUi();
+  }
+
+  async function startWebRtc() {
+    if (!serverWebrtcEnabled || typeof RTCPeerConnection !== 'function') {
+      activateJpegFallback('WebRTC unavailable');
+      return;
+    }
+
+    closeWebRtc();
+    activeTransport = 'webrtc';
+    updateTransportButton();
+    syncMediaVisibility();
+    setConnDot('connecting');
+    setStatusOverlay(true, 'Connecting H.264 stream...', true);
+
+    try {
+      const peer = new RTCPeerConnection({ iceServers: [] });
+      pc = peer;
+      peer.addTransceiver('video', { direction: 'recvonly' });
+
+      peer.ontrack = (ev) => {
+        if (pc !== peer) return;
+        const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
+        videoEl.srcObject = stream;
+        videoEl.play().catch(() => {});
+        syncMediaVisibility();
+      };
+
+      const checkConnected = () => {
+        if (pc !== peer) return;
+        const ice = peer.iceConnectionState;
+        const conn = peer.connectionState;
+        if (ice === 'connected' || ice === 'completed' || conn === 'connected') {
+          if (webrtcFallbackTimer) {
+            clearTimeout(webrtcFallbackTimer);
+            webrtcFallbackTimer = null;
+          }
+          if (!hostBlanked) {
+            setConnDot('live');
+            setStatusOverlay(false);
+          }
+          videoEl.play().catch(() => {});
+        } else if (ice === 'failed' || conn === 'failed') {
+          activateJpegFallback('WebRTC connection failed; switched to JPEG');
+        }
+      };
+
+      peer.oniceconnectionstatechange = checkConnected;
+      peer.onconnectionstatechange = checkConnected;
+
+      const offer = await peer.createOffer();
+      await peer.setLocalDescription(offer);
+
+      // Brief ICE gather wait (up to 350ms) so browser host candidate is bundled cleanly.
+      if (peer.iceGatheringState !== 'complete') {
+        await new Promise((resolve) => {
+          const t = setTimeout(resolve, 350);
+          peer.addEventListener('icegatheringstatechange', () => {
+            if (peer.iceGatheringState === 'complete') {
+              clearTimeout(t);
+              resolve();
+            }
+          });
+        });
+      }
+
+      if (pc !== peer || !ws || ws.readyState !== WebSocket.OPEN) return;
+
+      sendControl({ type: 'webrtc_offer', sdp: peer.localDescription.sdp });
+
+      webrtcFallbackTimer = setTimeout(() => {
+        if (pc === peer && peer.connectionState !== 'connected' && peer.iceConnectionState !== 'connected') {
+          activateJpegFallback('WebRTC timeout (UDP blocked?); switched to JPEG');
+        }
+      }, WEBRTC_CONNECT_TIMEOUT_MS);
+    } catch (err) {
+      activateJpegFallback(`WebRTC error: ${err}`);
     }
   }
 
@@ -157,6 +336,7 @@
   }
 
   function cleanupWs() {
+    closeWebRtc();
     if (pingTimer) {
       clearInterval(pingTimer);
       pingTimer = null;
@@ -191,6 +371,7 @@
   function connectWs() {
     cleanupWs();
     shouldReconnect = true;
+    hostBlanked = false;
     setConnDot('connecting');
     setStatusOverlay(true, 'Connecting...', true);
 
@@ -200,10 +381,6 @@
 
     ws.onopen = () => {
       reconnectAttempt = 0;
-      setConnDot('live');
-      setStatusOverlay(false);
-      updateTelemetryUi();
-
       pingTimer = setInterval(() => {
         sendControl({ type: 'ping', client_ts: Date.now() });
       }, 2000);
@@ -218,11 +395,10 @@
       }
     };
 
-    ws.onerror = () => {
-      // onclose handles reconnect / auth check
-    };
+    ws.onerror = () => {};
 
     ws.onclose = async (ev) => {
+      closeWebRtc();
       if (pingTimer) {
         clearInterval(pingTimer);
         pingTimer = null;
@@ -230,7 +406,6 @@
       ws = null;
 
       if (ev.code === 4001) {
-        // Kicked by host
         shouldReconnect = false;
         clearCanvas();
         showPinScreen('Disconnected by host. Enter the new PIN to reconnect.');
@@ -239,7 +414,6 @@
 
       if (!shouldReconnect) return;
 
-      // Verify whether session cookie is still valid before retrying forever.
       try {
         const res = await fetch('/api/auth/status', { cache: 'no-store' });
         if (res.ok) {
@@ -251,15 +425,13 @@
             return;
           }
         }
-      } catch (_) {
-        // Network temporarily down; fall through to backoff reconnect.
-      }
+      } catch (_) {}
 
       scheduleReconnect();
     };
   }
 
-  function handleControlMessage(raw) {
+  async function handleControlMessage(raw) {
     let msg;
     try {
       msg = JSON.parse(raw);
@@ -269,6 +441,8 @@
 
     switch (msg.type) {
       case 'stream_meta': {
+        const firstNegotiation = !pc && activeTransport !== 'webrtc';
+        serverWebrtcEnabled = !!msg.webrtc_enabled;
         streamWidth = msg.width || streamWidth;
         streamHeight = msg.height || streamHeight;
         if (streamWidth > 0 && streamHeight > 0) {
@@ -278,20 +452,48 @@
           }
         }
         populateMonitors(msg.monitors || [], msg.active_monitor_id);
+        updateTransportButton();
+
+        if (firstNegotiation) {
+          if (serverWebrtcEnabled && preferredTransport === 'webrtc') {
+            startWebRtc();
+          } else {
+            activateJpegFallback();
+          }
+        }
         updateTelemetryUi();
+        break;
+      }
+      case 'webrtc_answer': {
+        if (pc && typeof msg.sdp === 'string') {
+          try {
+            await pc.setRemoteDescription({ type: 'answer', sdp: msg.sdp });
+          } catch (err) {
+            activateJpegFallback(`Failed to apply WebRTC answer: ${err}`);
+          }
+        }
         break;
       }
       case 'host_status': {
         if (msg.state === 'active') {
+          hostBlanked = false;
+          syncMediaVisibility();
           setConnDot('live');
           setStatusOverlay(false);
+          if (activeTransport === 'webrtc') {
+            videoEl.play().catch(() => {});
+          }
         } else if (msg.state === 'paused') {
-          setConnDot('connecting');
+          hostBlanked = true;
           clearCanvas();
+          syncMediaVisibility();
+          setConnDot('connecting');
           setStatusOverlay(true, msg.message || 'Stream paused by host', false);
         } else if (msg.state === 'locked') {
-          setConnDot('connecting');
+          hostBlanked = true;
           clearCanvas();
+          syncMediaVisibility();
+          setConnDot('connecting');
           setStatusOverlay(true, msg.message || 'Host screen locked', true);
         } else {
           setConnDot('connecting');
@@ -300,7 +502,7 @@
         break;
       }
       case 'pong': {
-        if (typeof msg.client_ts === 'number') {
+        if (activeTransport !== 'webrtc' && typeof msg.client_ts === 'number') {
           rttMs = Math.max(0, Date.now() - msg.client_ts);
         }
         if (typeof msg.quality === 'number') {
@@ -312,8 +514,11 @@
       case 'error': {
         if (msg.code === 'kicked') {
           shouldReconnect = false;
+          closeWebRtc();
           clearCanvas();
           showPinScreen(msg.message || 'Disconnected by host.');
+        } else if (msg.code === 'webrtc_failed') {
+          activateJpegFallback(msg.message);
         }
         break;
       }
@@ -336,9 +541,9 @@
     monitorSelect.classList.remove('hidden');
   }
 
-  // --- Binary Frame Decoding (ImageBitmap + immediate .close()) ---
+  // --- Binary JPEG Decoding (Fallback Mode: ImageBitmap + immediate .close()) ---
   function handleBinaryFrame(buf) {
-    if (buf.byteLength <= HEADER_LEN) return;
+    if (activeTransport !== 'jpeg' || buf.byteLength <= HEADER_LEN) return;
     const view = new DataView(buf);
     const version = view.getUint8(0);
     const codec = view.getUint8(1);
@@ -348,7 +553,6 @@
     const payload = buf.slice(HEADER_LEN);
     bytesWindow += buf.byteLength;
 
-    // Coalesce: if decoder is busy, overwrite pending frame (ack skipped frame so server doesn't stall).
     if (pendingFrame) {
       sendControl({ type: 'ack', frame_id: pendingFrame.frameId });
     }
@@ -378,7 +582,6 @@
           ctx.drawImage(bitmap, 0, 0);
           frameCountWindow += 1;
         } catch (_) {
-          // Ignore corrupted/aborted frame
         } finally {
           if (bitmap) {
             bitmap.close();
@@ -428,6 +631,20 @@
   btnResetZoom.addEventListener('click', (e) => {
     e.stopPropagation();
     resetZoom();
+    resetHudHideTimer();
+  });
+
+  btnTransport.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (!serverWebrtcEnabled) return;
+    if (activeTransport === 'webrtc') {
+      preferredTransport = 'jpeg';
+      activateJpegFallback('User switched to JPEG');
+    } else {
+      preferredTransport = 'webrtc';
+      sendControl({ type: 'set_transport', mode: 'webrtc' });
+      startWebRtc();
+    }
     resetHudHideTimer();
   });
 
@@ -496,7 +713,9 @@
       tx = Math.min(maxTx, Math.max(-maxTx, tx));
       ty = Math.min(maxTy, Math.max(-maxTy, ty));
     }
-    canvas.style.transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
+    const transform = `translate3d(${tx}px, ${ty}px, 0) scale(${scale})`;
+    canvas.style.transform = transform;
+    videoEl.style.transform = transform;
     btnResetZoom.classList.toggle('hidden', scale <= 1.01);
   }
 
@@ -615,7 +834,6 @@
   viewport.addEventListener('pointerup', onPointerEnd);
   viewport.addEventListener('pointercancel', onPointerEnd);
 
-  // Desktop mouse wheel zoom convenience
   viewport.addEventListener('wheel', (e) => {
     e.preventDefault();
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
@@ -625,7 +843,6 @@
 
   window.addEventListener('resize', clampTransform);
 
-  // Reconnect immediately & re-acquire Wake Lock when returning from phone lock / background tab
   document.addEventListener('visibilitychange', () => {
     if (document.visibilityState === 'visible' && !viewerScreen.classList.contains('hidden')) {
       requestWakeLock();
@@ -636,6 +853,8 @@
         }
         reconnectAttempt = 0;
         connectWs();
+      } else if (activeTransport === 'webrtc' && videoEl.paused) {
+        videoEl.play().catch(() => {});
       }
     }
   });
@@ -696,9 +915,7 @@
         showViewerScreen();
         return;
       }
-    } catch (_) {
-      // Fall back to PIN screen
-    }
+    } catch (_) {}
 
     const hint = errParam === 'qr_invalid'
       ? 'QR link expired or already used. Enter the 6-digit PIN from the host terminal.'

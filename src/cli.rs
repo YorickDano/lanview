@@ -1,7 +1,17 @@
 use std::net::Ipv4Addr;
 use std::path::PathBuf;
 
-use clap::Parser;
+use clap::{Parser, ValueEnum};
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq, ValueEnum)]
+pub enum CodecMode {
+    /// WebRTC H.264 (GPU/SW Media Foundation) with automatic JPEG fallback
+    Auto,
+    /// Force H.264 WebRTC streaming (and H.264 benchmark in --bench mode)
+    H264,
+    /// Force JPEG-over-WebSocket streaming only (disables WebRTC)
+    Jpeg,
+}
 
 #[derive(Debug, Clone, Parser)]
 #[command(
@@ -22,11 +32,15 @@ pub struct Cli {
     #[arg(long)]
     pub ip: Option<Ipv4Addr>,
 
+    /// Video transport/codec mode: auto (WebRTC H.264 + JPEG fallback), h264, or jpeg
+    #[arg(long, value_enum, default_value_t = CodecMode::Auto)]
+    pub codec: CodecMode,
+
     /// Target maximum frame rate (1..=60)
-    #[arg(long, default_value_t = 30, value_parser = clap::value_parser!(u32).range(1..=60))]
+    #[arg(long, default_value_t = 60, value_parser = clap::value_parser!(u32).range(1..=60))]
     pub fps: u32,
 
-    /// Initial JPEG quality (10..=95)
+    /// Initial quality level (10..=95; maps to JPEG quality and H.264 bitrate)
     #[arg(long, default_value_t = 75, value_parser = clap::value_parser!(u8).range(10..=95))]
     pub quality: u8,
 
@@ -58,7 +72,7 @@ pub struct Cli {
     #[arg(long)]
     pub allow_non_private: bool,
 
-    /// Run local capture + resize + JPEG encode benchmark and exit
+    /// Run local capture + resize + encode benchmark and exit
     #[arg(long)]
     pub bench: bool,
 
@@ -66,7 +80,7 @@ pub struct Cli {
     #[arg(long, default_value_t = 100, value_parser = clap::value_parser!(u64).range(1..=10000))]
     pub bench_frames: u64,
 
-    /// Output path for the sample JPEG written in --bench mode
+    /// Output path for the sample JPEG written in --bench mode (when benchmarking JPEG)
     #[arg(long, default_value = "lanview_bench.jpg")]
     pub bench_out: PathBuf,
 }

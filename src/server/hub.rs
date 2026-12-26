@@ -1,5 +1,5 @@
-use std::net::IpAddr;
-use std::sync::atomic::{AtomicU64, Ordering};
+use std::net::{IpAddr, Ipv4Addr};
+use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
 use std::time::Instant;
 
@@ -7,12 +7,18 @@ use tokio::sync::{broadcast, watch};
 use tracing::info;
 
 use crate::capture::CaptureTarget;
-use crate::encode::{EncodedFrame, PipelineConfig};
-use crate::protocol::{HostState, MonitorInfo, PROTOCOL_VERSION, ServerMessage, StreamMode};
+use crate::encode::{EncodedFrame, H264Frame, PipelineConfig};
+use crate::protocol::{
+    HostState, MonitorInfo, PROTOCOL_VERSION, ServerMessage, StreamMode, TransportMode,
+};
+
+const TRANSPORT_JPEG: u8 = 0;
+const TRANSPORT_WEBRTC: u8 = 1;
 
 #[derive(Debug, Clone)]
 pub struct CaptureDesiredState {
-    pub active_viewers: usize,
+    pub h264_viewers: usize,
+    pub jpeg_viewers: usize,
     pub paused: bool,
     pub shutdown: bool,
     pub config: PipelineConfig,
@@ -23,8 +29,12 @@ pub struct CaptureDesiredState {
 }
 
 impl CaptureDesiredState {
+    pub fn active_viewers(&self) -> usize {
+        self.h264_viewers + self.jpeg_viewers
+    }
+
     pub fn should_capture(&self) -> bool {
-        !self.shutdown && !self.paused && self.active_viewers > 0
+        !self.shutdown && !self.paused && self.active_viewers() > 0
     }
 }
 
@@ -42,10 +52,13 @@ pub struct StreamSnapshot {
 
 pub struct Hub {
     max_clients: usize,
+    webrtc_enabled: bool,
+    candidate_ips: Vec<Ipv4Addr>,
     desired: Mutex<CaptureDesiredState>,
     wake_cvar: Condvar,
     snapshot: Mutex<StreamSnapshot>,
     frame_tx: watch::Sender<Option<Arc<EncodedFrame>>>,
+    h264_tx: broadcast::Sender<Arc<H264Frame>>,
     control_tx: broadcast::Sender<ServerMessage>,
     kick_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
@@ -58,6 +71,8 @@ impl Hub {
         initial_config: PipelineConfig,
         initial_target: CaptureTarget,
         initial_monitors: Vec<MonitorInfo>,
+        webrtc_enabled: bool,
+        candidate_ips: Vec<Ipv4Addr>,
     ) -> Arc<Self> {
         let window_mode = matches!(initial_target, CaptureTarget::Window(_));
         let active_monitor_id = match initial_target {
@@ -77,14 +92,18 @@ impl Hub {
             .unwrap_or((1280, 720));
 
         let (frame_tx, _) = watch::channel(None);
+        let (h264_tx, _) = broadcast::channel(16);
         let (control_tx, _) = broadcast::channel(64);
         let (kick_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
 
         Arc::new(Self {
             max_clients: max_clients.max(1),
+            webrtc_enabled,
+            candidate_ips,
             desired: Mutex::new(CaptureDesiredState {
-                active_viewers: 0,
+                h264_viewers: 0,
+                jpeg_viewers: 0,
                 paused: false,
                 shutdown: false,
                 config: initial_config,
@@ -105,6 +124,7 @@ impl Hub {
                 window_mode,
             }),
             frame_tx,
+            h264_tx,
             control_tx,
             kick_tx,
             shutdown_tx,
@@ -116,19 +136,37 @@ impl Hub {
         self.max_clients
     }
 
+    pub fn webrtc_enabled(&self) -> bool {
+        self.webrtc_enabled
+    }
+
+    pub fn candidate_ips(&self) -> Vec<Ipv4Addr> {
+        self.candidate_ips.clone()
+    }
+
     /// Atomically reserves a viewer slot or returns the current active count if full.
     pub fn try_acquire_viewer(
         self: &Arc<Self>,
         peer_ip: IpAddr,
         user_agent: String,
     ) -> Result<ViewerGuard, usize> {
+        let initial_mode = if self.webrtc_enabled {
+            TransportMode::Webrtc
+        } else {
+            TransportMode::Jpeg
+        };
+
         let mut st = self.desired.lock().unwrap();
-        if st.shutdown || st.active_viewers >= self.max_clients {
-            return Err(st.active_viewers);
+        let active_now = st.active_viewers();
+        if st.shutdown || active_now >= self.max_clients {
+            return Err(active_now);
         }
-        st.active_viewers += 1;
+        match initial_mode {
+            TransportMode::Webrtc => st.h264_viewers += 1,
+            TransportMode::Jpeg => st.jpeg_viewers += 1,
+        }
         st.keyframe_version = st.keyframe_version.wrapping_add(1);
-        let active = st.active_viewers;
+        let active = st.active_viewers();
         drop(st);
         self.wake_cvar.notify_all();
 
@@ -139,16 +177,42 @@ impl Hub {
         );
         info!(%peer_ip, active, max = self.max_clients, "viewer connected");
 
+        let mode_atom = Arc::new(AtomicU8::new(encode_transport(initial_mode)));
         Ok(ViewerGuard {
             hub: Arc::clone(self),
             peer_ip,
+            mode: mode_atom,
         })
     }
 
-    fn release_viewer(&self, peer_ip: IpAddr) {
+    fn switch_viewer_transport(&self, mode_atom: &AtomicU8, target: TransportMode) {
+        let target_u8 = encode_transport(target);
         let mut st = self.desired.lock().unwrap();
-        st.active_viewers = st.active_viewers.saturating_sub(1);
-        let active = st.active_viewers;
+        let prev_u8 = mode_atom.swap(target_u8, Ordering::SeqCst);
+        if prev_u8 == target_u8 {
+            return;
+        }
+        if prev_u8 == TRANSPORT_WEBRTC {
+            st.h264_viewers = st.h264_viewers.saturating_sub(1);
+            st.jpeg_viewers += 1;
+        } else {
+            st.jpeg_viewers = st.jpeg_viewers.saturating_sub(1);
+            st.h264_viewers += 1;
+        }
+        st.keyframe_version = st.keyframe_version.wrapping_add(1);
+        drop(st);
+        self.wake_cvar.notify_all();
+    }
+
+    fn release_viewer(&self, peer_ip: IpAddr, mode_atom: &AtomicU8) {
+        let mut st = self.desired.lock().unwrap();
+        let cur = mode_atom.load(Ordering::SeqCst);
+        if cur == TRANSPORT_WEBRTC {
+            st.h264_viewers = st.h264_viewers.saturating_sub(1);
+        } else {
+            st.jpeg_viewers = st.jpeg_viewers.saturating_sub(1);
+        }
+        let active = st.active_viewers();
         drop(st);
         self.wake_cvar.notify_all();
 
@@ -163,6 +227,10 @@ impl Hub {
         self.frame_tx.subscribe()
     }
 
+    pub fn subscribe_h264(&self) -> broadcast::Receiver<Arc<H264Frame>> {
+        self.h264_tx.subscribe()
+    }
+
     pub fn subscribe_control(&self) -> broadcast::Receiver<ServerMessage> {
         self.control_tx.subscribe()
     }
@@ -175,24 +243,38 @@ impl Hub {
         self.shutdown_tx.subscribe()
     }
 
+    pub fn request_keyframe(&self) {
+        let mut st = self.desired.lock().unwrap();
+        st.keyframe_version = st.keyframe_version.wrapping_add(1);
+        drop(st);
+        self.wake_cvar.notify_all();
+    }
+
     pub fn publish_frame(&self, frame: Arc<EncodedFrame>, server_fps: f32) {
-        let dims_changed = {
-            let mut snap = self.snapshot.lock().unwrap();
-            snap.server_fps = server_fps;
-            if snap.output_width != frame.width || snap.output_height != frame.height {
-                snap.output_width = frame.width;
-                snap.output_height = frame.height;
-                true
-            } else {
-                false
-            }
-        };
-
+        let dims_changed = self.update_output_dims(frame.width, frame.height, server_fps);
         let _ = self.frame_tx.send(Some(frame));
-
         if dims_changed {
-            let meta = self.stream_meta_message();
-            let _ = self.control_tx.send(meta);
+            let _ = self.control_tx.send(self.stream_meta_message());
+        }
+    }
+
+    pub fn publish_h264_frame(&self, frame: Arc<H264Frame>, server_fps: f32) {
+        let dims_changed = self.update_output_dims(frame.width, frame.height, server_fps);
+        let _ = self.h264_tx.send(frame);
+        if dims_changed {
+            let _ = self.control_tx.send(self.stream_meta_message());
+        }
+    }
+
+    fn update_output_dims(&self, width: u32, height: u32, server_fps: f32) -> bool {
+        let mut snap = self.snapshot.lock().unwrap();
+        snap.server_fps = server_fps;
+        if snap.output_width != width || snap.output_height != height {
+            snap.output_width = width;
+            snap.output_height = height;
+            true
+        } else {
+            false
         }
     }
 
@@ -205,7 +287,7 @@ impl Hub {
             let mut snap = self.snapshot.lock().unwrap();
             snap.monitors = monitors;
             snap.active_monitor_id = active_monitor_id;
-            Self::build_meta(&snap)
+            self.build_meta(&snap)
         };
         let _ = self.control_tx.send(meta);
     }
@@ -229,7 +311,7 @@ impl Hub {
 
     pub fn stream_meta_message(&self) -> ServerMessage {
         let snap = self.snapshot.lock().unwrap();
-        Self::build_meta(&snap)
+        self.build_meta(&snap)
     }
 
     pub fn host_status_message(&self) -> ServerMessage {
@@ -315,7 +397,6 @@ impl Hub {
             && st.config.max_height != h
         {
             st.config.max_height = h;
-            // Keep width bound proportional for 16:9 / ultrawide when user picks Sharp (1080p).
             st.config.max_width = st.config.max_width.max((h * 16 / 9).min(3840));
             changed = true;
         }
@@ -333,6 +414,7 @@ impl Hub {
         }
         if changed {
             st.config_version = st.config_version.wrapping_add(1);
+            st.keyframe_version = st.keyframe_version.wrapping_add(1);
         }
 
         if let Some(mid) = monitor_switch
@@ -433,10 +515,11 @@ impl Hub {
         }
     }
 
-    fn build_meta(snap: &StreamSnapshot) -> ServerMessage {
+    fn build_meta(&self, snap: &StreamSnapshot) -> ServerMessage {
         ServerMessage::StreamMeta {
             protocol_version: PROTOCOL_VERSION,
             mode: StreamMode::ViewOnly,
+            webrtc_enabled: self.webrtc_enabled,
             active_monitor_id: snap.active_monitor_id,
             width: snap.output_width,
             height: snap.output_height,
@@ -445,14 +528,59 @@ impl Hub {
     }
 }
 
+#[derive(Clone)]
+pub struct ViewerHandle {
+    hub: Arc<Hub>,
+    mode: Arc<AtomicU8>,
+}
+
+impl ViewerHandle {
+    pub fn set_transport(&self, mode: TransportMode) {
+        self.hub.switch_viewer_transport(&self.mode, mode);
+    }
+}
+
 pub struct ViewerGuard {
     hub: Arc<Hub>,
     peer_ip: IpAddr,
+    mode: Arc<AtomicU8>,
+}
+
+impl ViewerGuard {
+    pub fn handle(&self) -> ViewerHandle {
+        ViewerHandle {
+            hub: Arc::clone(&self.hub),
+            mode: Arc::clone(&self.mode),
+        }
+    }
+
+    pub fn transport(&self) -> TransportMode {
+        decode_transport(self.mode.load(Ordering::SeqCst))
+    }
+
+    pub fn set_transport(&self, mode: TransportMode) {
+        self.hub.switch_viewer_transport(&self.mode, mode);
+    }
 }
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        self.hub.release_viewer(self.peer_ip);
+        self.hub.release_viewer(self.peer_ip, &self.mode);
+    }
+}
+
+fn encode_transport(mode: TransportMode) -> u8 {
+    match mode {
+        TransportMode::Jpeg => TRANSPORT_JPEG,
+        TransportMode::Webrtc => TRANSPORT_WEBRTC,
+    }
+}
+
+fn decode_transport(v: u8) -> TransportMode {
+    if v == TRANSPORT_WEBRTC {
+        TransportMode::Webrtc
+    } else {
+        TransportMode::Jpeg
     }
 }
 
@@ -477,6 +605,7 @@ fn shorten_ua(ua: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use axum::body::Bytes;
     use std::net::Ipv4Addr;
 
     fn test_hub(max_clients: usize) -> Arc<Hub> {
@@ -486,7 +615,7 @@ mod tests {
                 max_width: 1920,
                 max_height: 720,
                 quality: 75,
-                max_fps: 30,
+                max_fps: 60,
             },
             CaptureTarget::Monitor(0),
             vec![MonitorInfo {
@@ -496,6 +625,8 @@ mod tests {
                 height: 1080,
                 is_primary: true,
             }],
+            true,
+            vec![Ipv4Addr::new(192, 168, 1, 42)],
         )
     }
 
@@ -509,13 +640,12 @@ mod tests {
                 frame_id: id,
                 width: 1280,
                 height: 720,
-                wire_bytes: Arc::from([0u8; 20].as_slice()),
+                wire_bytes: Bytes::from_static(&[0u8; 20]),
                 payload_len: 6,
             });
             hub.publish_frame(frame, 30.0);
         }
 
-        // Slow consumer only reads once and must receive the newest frame (10), skipping 1..=9.
         let latest = rx
             .borrow_and_update()
             .clone()
@@ -524,7 +654,7 @@ mod tests {
     }
 
     #[test]
-    fn viewer_cap_enforced_and_released_on_drop() {
+    fn viewer_cap_and_transport_switch_accounted_cleanly() {
         let hub = test_hub(1);
         let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 15));
 
@@ -534,14 +664,22 @@ mod tests {
             .try_acquire_viewer(ip, "iPhone".into())
             .expect("first viewer allowed");
         assert!(hub.desired_state().should_capture());
+        assert_eq!(hub.desired_state().h264_viewers, 1);
+        assert_eq!(hub.desired_state().jpeg_viewers, 0);
+
+        // Switch to JPEG fallback
+        guard.set_transport(TransportMode::Jpeg);
+        assert_eq!(hub.desired_state().h264_viewers, 0);
+        assert_eq!(hub.desired_state().jpeg_viewers, 1);
 
         // Second viewer blocked while cap = 1.
         assert_eq!(hub.try_acquire_viewer(ip, "Android".into()).err(), Some(1));
 
         drop(guard);
         assert!(!hub.desired_state().should_capture());
+        assert_eq!(hub.desired_state().h264_viewers, 0);
+        assert_eq!(hub.desired_state().jpeg_viewers, 0);
 
-        // Slot is free again after drop.
         assert!(hub.try_acquire_viewer(ip, "Android".into()).is_ok());
     }
 }

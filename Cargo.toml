@@ -17,6 +17,7 @@ qrcode = "0.14"
 rand = "0.8"
 serde = { version = "1", features = ["derive"] }
 serde_json = "1"
+str0m = { version = "0.14", default-features = false, features = ["wincrypto"] }
 subtle = "2"
 thiserror = "2"
 tokio = { version = "1", features = ["rt-multi-thread", "macros", "sync", "time", "net", "signal"] }
@@ -25,6 +26,14 @@ tracing-subscriber = { version = "0.3", features = ["env-filter"] }
 xxhash-rust = { version = "0.8", features = ["xxh3"] }
 
 [target.'cfg(windows)'.dependencies]
+windows = { version = "0.62", features = [
+    "Win32_Foundation",
+    "Win32_System_Com",
+    "Win32_System_Com_StructuredStorage",
+    "Win32_System_Ole",
+    "Win32_System_Variant",
+    "Win32_Media_MediaFoundation",
+] }
 windows-capture = "2.0"
 
 [dev-dependencies]

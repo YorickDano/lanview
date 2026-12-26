@@ -1,4 +1,5 @@
 pub mod hub;
+pub mod webrtc;
 pub mod ws;
 
 use std::net::SocketAddr;
@@ -276,10 +277,12 @@ mod tests {
                 max_width: 1920,
                 max_height: 720,
                 quality: 75,
-                max_fps: 30,
+                max_fps: 60,
             },
             CaptureTarget::Monitor(0),
             vec![],
+            true,
+            vec![Ipv4Addr::new(192, 168, 1, 42)],
         );
         let router = build_router(AppState {
             auth: Arc::clone(&auth),

@@ -18,12 +18,15 @@ use crossterm::event::{self, Event, KeyCode, KeyEventKind, KeyModifiers};
 use crossterm::terminal;
 use tokio::net::TcpListener;
 use tracing::{info, warn};
+use xxhash_rust::xxh3::xxh3_64;
 
 use crate::capture::supervisor::spawn_capture_supervisor;
 use crate::capture::{CaptureSessionConfig, CaptureTarget, default_capturer};
-use crate::cli::Cli;
+use crate::cli::{Cli, CodecMode};
+#[cfg(windows)]
+use crate::encode::h264_mf::{MfH264Encoder, target_bitrate_bps};
 use crate::encode::jpeg::JpegEncoder;
-use crate::encode::{FramePipeline, PipelineConfig, ProcessOutcome};
+use crate::encode::{BgraScaler, FramePipeline, PipelineConfig, ProcessOutcome};
 use crate::network::{LanDiscovery, discover_lan_ip, print_startup_banner};
 use crate::protocol::BINARY_HEADER_LEN;
 use crate::security::auth::AuthManager;
@@ -74,6 +77,13 @@ async fn run_server(cli: Cli) -> Result<()> {
             .unwrap_or_else(|| format!("Monitor #{idx}")),
     };
 
+    let webrtc_enabled = cli.codec != CodecMode::Jpeg;
+    let transport_desc = match cli.codec {
+        CodecMode::Auto => "WebRTC H.264 (GPU/SW) + JPEG fallback".to_string(),
+        CodecMode::H264 => "WebRTC H.264 (GPU/SW)".to_string(),
+        CodecMode::Jpeg => "JPEG over WebSocket".to_string(),
+    };
+
     let initial_config = PipelineConfig {
         max_width: cli.max_width,
         max_height: cli.max_height,
@@ -84,12 +94,21 @@ async fn run_server(cli: Cli) -> Result<()> {
     let (listener, bound_port) = bind_listener(cli.port, cli.strict_port).await?;
     let discovery = discover_lan_ip(cli.ip);
 
+    let mut candidate_ips = vec![discovery.primary];
+    for c in &discovery.candidates {
+        if c.score >= 0 && !candidate_ips.contains(&c.ip) {
+            candidate_ips.push(c.ip);
+        }
+    }
+
     let auth = Arc::new(AuthManager::new());
     let hub = Hub::new(
         usize::from(cli.max_clients),
         initial_config,
         initial_target,
         monitors,
+        webrtc_enabled,
+        candidate_ips,
     );
 
     let secrets = auth.current_secrets();
@@ -100,6 +119,7 @@ async fn run_server(cli: Cli) -> Result<()> {
         &secrets.qr_token,
         cli.max_clients,
         &target_desc,
+        &transport_desc,
     );
 
     let capture_thread = spawn_capture_supervisor(capturer, Arc::clone(&hub), !cli.no_cursor);
@@ -111,9 +131,9 @@ async fn run_server(cli: Cli) -> Result<()> {
         bound_port,
         cli.max_clients,
         target_desc,
+        transport_desc,
     );
 
-    // Bridge OS Ctrl+C signal into Hub shutdown as well.
     let hub_ctrlc = Arc::clone(&hub);
     tokio::spawn(async move {
         if tokio::signal::ctrl_c().await.is_ok() {
@@ -146,7 +166,6 @@ async fn run_server(cli: Cli) -> Result<()> {
     .await
     .context("HTTP server failed")?;
 
-    // Ensure shutdown is broadcast and join background OS threads cleanly.
     hub.trigger_shutdown();
     if let Err(err) = capture_thread.join() {
         warn!("capture supervisor thread join error: {err:?}");
@@ -169,9 +188,7 @@ async fn bind_listener(start_port: u16, strict_port: bool) -> Result<(TcpListene
         match TcpListener::bind(addr).await {
             Ok(listener) => {
                 if offset > 0 {
-                    println!(
-                        "[!] Port {start_port} was in use; bound to port {port} instead."
-                    );
+                    println!("[!] Port {start_port} was in use; bound to port {port} instead.");
                 }
                 return Ok((listener, port));
             }
@@ -203,6 +220,7 @@ fn spawn_host_hotkeys(
     port: u16,
     max_clients: u16,
     target_desc: String,
+    transport_desc: String,
 ) -> Option<std::thread::JoinHandle<()>> {
     if !std::io::stdin().is_terminal() {
         return None;
@@ -231,7 +249,6 @@ fn spawn_host_hotkeys(
                     continue;
                 }
 
-                // Handle Ctrl+C in raw mode explicitly.
                 if key.modifiers.contains(KeyModifiers::CONTROL)
                     && matches!(key.code, KeyCode::Char('c') | KeyCode::Char('C'))
                 {
@@ -264,6 +281,7 @@ fn spawn_host_hotkeys(
                             &secrets.qr_token,
                             max_clients,
                             &target_desc,
+                            &transport_desc,
                         );
                         let _ = terminal::enable_raw_mode();
                     }
@@ -282,11 +300,12 @@ fn spawn_host_hotkeys(
     Some(handle)
 }
 
-// --- Phase 1 Local Pipeline Benchmark (--bench) ---
+// --- Local Pipeline Benchmark (--bench) ---
 
 struct BenchStats {
     arrived: u64,
     encoded: u64,
+    keyframes: u64,
     skipped_static: u64,
     total_hash_us: u64,
     total_resize_us: u64,
@@ -294,6 +313,7 @@ struct BenchStats {
     total_pipeline_us: u64,
     total_bytes: u64,
     sample_written: bool,
+    backend_label: String,
     src_dims: (u32, u32),
     dst_dims: (u32, u32),
     done: bool,
@@ -319,10 +339,13 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
         max_fps: cli.fps,
     };
 
+    let bench_h264 = cli.codec != CodecMode::Jpeg;
+
     let stats = Arc::new((
         Mutex::new(BenchStats {
             arrived: 0,
             encoded: 0,
+            keyframes: 0,
             skipped_static: 0,
             total_hash_us: 0,
             total_resize_us: 0,
@@ -330,6 +353,11 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
             total_pipeline_us: 0,
             total_bytes: 0,
             sample_written: false,
+            backend_label: if bench_h264 {
+                "H.264 Media Foundation".to_string()
+            } else {
+                "JPEG SIMD".to_string()
+            },
             src_dims: (0, 0),
             dst_dims: (0, 0),
             done: false,
@@ -338,13 +366,19 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
     ));
 
     let stop_flag = Arc::new(AtomicBool::new(false));
-    let mut pipeline = FramePipeline::new(JpegEncoder::new());
     let target_frames = cli.bench_frames;
     let bench_out = cli.bench_out.clone();
 
     let stats_cb = Arc::clone(&stats);
     let stop_cb = Arc::clone(&stop_flag);
     let start_time = Instant::now();
+
+    let mut jpeg_pipeline = FramePipeline::new(JpegEncoder::new());
+    let mut scaler = BgraScaler::new();
+    #[cfg(windows)]
+    let mut h264_enc: Option<MfH264Encoder> = None;
+    #[cfg(windows)]
+    let mut h264_out: Vec<u8> = Vec::with_capacity(128 * 1024);
 
     let handle = capturer.start_capture(
         CaptureSessionConfig {
@@ -361,39 +395,108 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
             st.arrived += 1;
             st.src_dims = (frame.width, frame.height);
 
-            let force = !st.sample_written;
-            match pipeline.process_bgra(
-                frame.bgra,
-                frame.width,
-                frame.height,
-                frame.timestamp_ms,
-                pipeline_cfg,
-                force,
-            ) {
-                Ok(ProcessOutcome::Encoded { frame: enc, timings }) => {
-                    st.encoded += 1;
-                    st.dst_dims = (enc.width, enc.height);
-                    st.total_hash_us += timings.hash_us;
-                    st.total_resize_us += timings.resize_us;
-                    st.total_encode_us += timings.encode_us;
-                    st.total_pipeline_us += timings.total_us();
-                    st.total_bytes += enc.payload_len as u64;
-                    if !st.sample_written {
-                        if let Err(err) =
-                            std::fs::write(&bench_out, &enc.wire_bytes[BINARY_HEADER_LEN..])
-                        {
-                            eprintln!("Failed to write sample JPEG {}: {err}", bench_out.display());
-                        } else {
-                            st.sample_written = true;
+            if bench_h264 {
+                #[cfg(windows)]
+                {
+                    let t0 = Instant::now();
+                    let _ = xxh3_64(frame.bgra);
+                    let hash_us = t0.elapsed().as_micros() as u64;
+
+                    let t_r = Instant::now();
+                    let (dst_w, dst_h, scaled) = match scaler.scale_if_needed(
+                        frame.bgra,
+                        frame.width,
+                        frame.height,
+                        pipeline_cfg.max_width,
+                        pipeline_cfg.max_height,
+                    ) {
+                        Ok(v) => v,
+                        Err(err) => {
+                            eprintln!("Resize error: {err}");
+                            return;
+                        }
+                    };
+                    let resize_us = t_r.elapsed().as_micros() as u64;
+
+                    let bitrate =
+                        target_bitrate_bps(dst_w, dst_h, pipeline_cfg.quality, pipeline_cfg.max_fps);
+                    if h264_enc.is_none() {
+                        match MfH264Encoder::new(dst_w, dst_h, pipeline_cfg.max_fps, bitrate) {
+                            Ok(enc) => {
+                                st.backend_label =
+                                    format!("{} ({:?})", enc.backend_name(), enc.backend_kind());
+                                h264_enc = Some(enc);
+                            }
+                            Err(err) => {
+                                eprintln!("H.264 init failed: {err}");
+                                st.done = true;
+                                stop_cb.store(true, Ordering::SeqCst);
+                                stats_cb.1.notify_all();
+                                return;
+                            }
+                        }
+                    }
+
+                    let t_e = Instant::now();
+                    if let Some(enc) = h264_enc.as_mut() {
+                        let force_kf = st.arrived == 1;
+                        match enc.encode_bgra(scaled, force_kf, &mut h264_out) {
+                            Ok(Some(unit)) => {
+                                let encode_us = t_e.elapsed().as_micros() as u64;
+                                st.encoded += 1;
+                                if unit.is_keyframe {
+                                    st.keyframes += 1;
+                                }
+                                st.dst_dims = (dst_w, dst_h);
+                                st.total_hash_us += hash_us;
+                                st.total_resize_us += resize_us;
+                                st.total_encode_us += encode_us;
+                                st.total_pipeline_us += hash_us + resize_us + encode_us;
+                                st.total_bytes += unit.len as u64;
+                            }
+                            Ok(None) => {}
+                            Err(err) => eprintln!("H.264 encode error: {err}"),
                         }
                     }
                 }
-                Ok(ProcessOutcome::SkippedStatic { hash_us }) => {
-                    st.skipped_static += 1;
-                    st.total_hash_us += hash_us;
-                }
-                Err(err) => {
-                    eprintln!("Pipeline error: {err}");
+            } else {
+                let force = !st.sample_written;
+                match jpeg_pipeline.process_bgra(
+                    frame.bgra,
+                    frame.width,
+                    frame.height,
+                    frame.timestamp_ms,
+                    pipeline_cfg,
+                    force,
+                ) {
+                    Ok(ProcessOutcome::Encoded { frame: enc, timings }) => {
+                        st.encoded += 1;
+                        st.dst_dims = (enc.width, enc.height);
+                        st.total_hash_us += timings.hash_us;
+                        st.total_resize_us += timings.resize_us;
+                        st.total_encode_us += timings.encode_us;
+                        st.total_pipeline_us += timings.total_us();
+                        st.total_bytes += enc.payload_len as u64;
+                        if !st.sample_written {
+                            if let Err(err) =
+                                std::fs::write(&bench_out, &enc.wire_bytes[BINARY_HEADER_LEN..])
+                            {
+                                eprintln!(
+                                    "Failed to write sample JPEG {}: {err}",
+                                    bench_out.display()
+                                );
+                            } else {
+                                st.sample_written = true;
+                            }
+                        }
+                    }
+                    Ok(ProcessOutcome::SkippedStatic { hash_us }) => {
+                        st.skipped_static += 1;
+                        st.total_hash_us += hash_us;
+                    }
+                    Err(err) => {
+                        eprintln!("Pipeline error: {err}");
+                    }
                 }
             }
 
@@ -432,6 +535,7 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
     let summary = BenchStats {
         arrived: guard.arrived,
         encoded: guard.encoded,
+        keyframes: guard.keyframes,
         skipped_static: guard.skipped_static,
         total_hash_us: guard.total_hash_us,
         total_resize_us: guard.total_resize_us,
@@ -439,6 +543,7 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
         total_pipeline_us: guard.total_pipeline_us,
         total_bytes: guard.total_bytes,
         sample_written: guard.sample_written,
+        backend_label: guard.backend_label.clone(),
         src_dims: guard.src_dims,
         dst_dims: guard.dst_dims,
         done: guard.done,
@@ -449,14 +554,15 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
     let elapsed_s = start_time.elapsed().as_secs_f64();
 
     println!("\n=== lanview Benchmark Summary ===");
-    println!("Elapsed: {:.2}s", elapsed_s);
+    println!("Encoder:    {}", summary.backend_label);
+    println!("Elapsed:    {:.2}s", elapsed_s);
     println!(
         "Resolution: {}x{} -> {}x{}",
         summary.src_dims.0, summary.src_dims.1, summary.dst_dims.0, summary.dst_dims.1
     );
     println!(
-        "Frames: arrived={}, encoded={}, skipped_static={}",
-        summary.arrived, summary.encoded, summary.skipped_static
+        "Frames:     arrived={}, encoded={}, keyframes={}, skipped_static={}",
+        summary.arrived, summary.encoded, summary.keyframes, summary.skipped_static
     );
     if summary.encoded > 0 {
         let enc = summary.encoded as f64;
@@ -466,9 +572,9 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
         let avg_total = (summary.total_pipeline_us as f64) / enc / 1000.0;
         let avg_kb = (summary.total_bytes as f64) / enc / 1024.0;
         println!(
-            "Avg pipeline: hash={avg_hash:.2}ms, resize={avg_resize:.2}ms, encode={avg_encode:.2}ms, total={avg_total:.2}ms"
+            "Avg time:   hash={avg_hash:.2}ms, resize={avg_resize:.2}ms, encode={avg_encode:.2}ms, total={avg_total:.2}ms"
         );
-        println!("Avg JPEG size: {avg_kb:.1} KB (quality={})", cli.quality);
+        println!("Avg frame:  {avg_kb:.1} KB (quality={})", cli.quality);
     }
     if summary.sample_written {
         println!("Sample JPEG written to: {}", cli.bench_out.display());

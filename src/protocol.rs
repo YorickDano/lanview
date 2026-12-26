@@ -115,6 +115,13 @@ pub enum StreamMode {
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
+pub enum TransportMode {
+    Webrtc,
+    Jpeg,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
 pub enum HostState {
     Active,
     Paused,
@@ -128,6 +135,7 @@ pub enum ErrorCode {
     ReadOnlyMode,
     InvalidConfig,
     Kicked,
+    WebrtcFailed,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -136,6 +144,7 @@ pub enum ServerMessage {
     StreamMeta {
         protocol_version: u8,
         mode: StreamMode,
+        webrtc_enabled: bool,
         active_monitor_id: usize,
         width: u32,
         height: u32,
@@ -145,6 +154,9 @@ pub enum ServerMessage {
         state: HostState,
         #[serde(skip_serializing_if = "Option::is_none")]
         message: Option<String>,
+    },
+    WebrtcAnswer {
+        sdp: String,
     },
     Pong {
         client_ts: u64,
@@ -172,6 +184,12 @@ pub enum ClientMessage {
         quality: Option<u8>,
         #[serde(default)]
         monitor_id: Option<usize>,
+    },
+    WebrtcOffer {
+        sdp: String,
+    },
+    SetTransport {
+        mode: TransportMode,
     },
     Ping {
         client_ts: u64,
@@ -232,17 +250,21 @@ mod tests {
         assert_eq!(ack, ClientMessage::Ack { frame_id: 4210 });
         assert!(reject_if_read_only(&ack).is_none());
 
-        let cfg: ClientMessage = serde_json::from_str(
-            r#"{"type":"set_config","max_height":720,"max_fps":30,"quality":75,"monitor_id":0}"#,
-        )
-        .expect("set_config");
+        let offer: ClientMessage =
+            serde_json::from_str(r#"{"type":"webrtc_offer","sdp":"v=0\r\n"}"#).expect("offer");
         assert_eq!(
-            cfg,
-            ClientMessage::SetConfig {
-                max_height: Some(720),
-                max_fps: Some(30),
-                quality: Some(75),
-                monitor_id: Some(0),
+            offer,
+            ClientMessage::WebrtcOffer {
+                sdp: "v=0\r\n".into()
+            }
+        );
+
+        let transport: ClientMessage =
+            serde_json::from_str(r#"{"type":"set_transport","mode":"webrtc"}"#).expect("transport");
+        assert_eq!(
+            transport,
+            ClientMessage::SetTransport {
+                mode: TransportMode::Webrtc
             }
         );
 
@@ -264,6 +286,7 @@ mod tests {
         let meta = ServerMessage::StreamMeta {
             protocol_version: PROTOCOL_VERSION,
             mode: StreamMode::ViewOnly,
+            webrtc_enabled: true,
             active_monitor_id: 0,
             width: 1280,
             height: 720,
@@ -278,6 +301,7 @@ mod tests {
         let json: serde_json::Value = serde_json::to_value(&meta).expect("serialize");
         assert_eq!(json["type"], "stream_meta");
         assert_eq!(json["mode"], "view_only");
+        assert_eq!(json["webrtc_enabled"], true);
         assert_eq!(json["monitors"][0]["is_primary"], true);
     }
 }

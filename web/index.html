@@ -33,7 +33,8 @@
 
   <main id="viewer-screen" class="screen hidden" aria-label="Live Screen Viewer">
     <div id="viewport">
-      <canvas id="screen"></canvas>
+      <video id="video" class="hidden" autoplay playsinline muted disablepictureinpicture></video>
+      <canvas id="screen" class="hidden"></canvas>
     </div>
 
     <div id="status-overlay" class="status-overlay hidden" role="status">
@@ -50,6 +51,7 @@
           <span id="stats-text">Connecting...</span>
         </div>
         <div class="hud-top-actions">
+          <button id="btn-transport" class="hud-btn hidden" type="button" title="Switch video transport">H.264</button>
           <button id="btn-reset-zoom" class="hud-btn hidden" type="button">1x</button>
           <button id="btn-hide-hud" class="hud-btn" type="button" aria-label="Hide controls">Hide</button>
         </div>
@@ -63,8 +65,8 @@
         </div>
 
         <div class="control-group" role="group" aria-label="Max FPS">
-          <button class="seg-btn" data-fps="15" type="button">15 fps</button>
-          <button class="seg-btn active" data-fps="30" type="button">30 fps</button>
+          <button class="seg-btn" data-fps="30" type="button">30 fps</button>
+          <button class="seg-btn active" data-fps="60" type="button">60 fps</button>
         </div>
 
         <select id="monitor-select" class="monitor-select hidden" aria-label="Select monitor"></select>

@@ -143,7 +143,8 @@ html, body {
   background: #000;
 }
 
-#screen {
+#screen,
+#video {
   display: block;
   max-width: 100%;
   max-height: 100%;
@@ -152,6 +153,7 @@ html, body {
   object-fit: contain;
   transform-origin: center center;
   will-change: transform;
+  pointer-events: none;
 }
 
 /* Status Overlay */

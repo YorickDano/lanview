@@ -6,15 +6,18 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use tracing::{debug, warn};
 
-use crate::protocol::{ClientMessage, ErrorCode, ServerMessage, reject_if_read_only};
+use crate::protocol::{
+    ClientMessage, ErrorCode, ServerMessage, TransportMode, reject_if_read_only,
+};
 use crate::server::hub::{Hub, ViewerGuard};
+use crate::server::webrtc::{WebRtcSession, start_webrtc_session};
 
-const MAX_IN_FLIGHT: usize = 2;
+const MAX_IN_FLIGHT: usize = 3;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IN_FLIGHT_STALE_TIMEOUT: Duration = Duration::from_secs(3);
 
-/// RTT-driven adaptive quality and FPS controller (Phase 4).
+/// RTT-driven adaptive quality and FPS controller (used in JPEG fallback mode).
 /// Steps down when smoothed RTT > 250ms for >= 2s; steps back up when < 100ms for >= 5s.
 #[derive(Debug, Clone)]
 pub struct AdaptiveController {
@@ -95,7 +98,7 @@ impl AdaptiveController {
     }
 }
 
-pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard) {
+pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard) {
     let (mut ws_tx, mut ws_rx) = socket.split();
 
     let mut frame_rx = hub.subscribe_frames();
@@ -105,12 +108,19 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
 
     let initial_cfg = hub.current_config();
     let mut adaptive = AdaptiveController::new(initial_cfg.quality, initial_cfg.max_fps);
+    let mut active_webrtc: Option<WebRtcSession> = None;
 
     // Send initial stream metadata and host status immediately upon connect.
-    if send_json(&mut ws_tx, &hub.stream_meta_message()).await.is_err() {
+    if send_json(&mut ws_tx, &hub.stream_meta_message())
+        .await
+        .is_err()
+    {
         return;
     }
-    if send_json(&mut ws_tx, &hub.host_status_message()).await.is_err() {
+    if send_json(&mut ws_tx, &hub.host_status_message())
+        .await
+        .is_err()
+    {
         return;
     }
 
@@ -120,23 +130,25 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
-    // If a cached frame is already available, send it right away so the screen isn't blank.
-    let initial_frame = frame_rx.borrow_and_update().clone();
-    if let Some(frame) = initial_frame {
-        if ws_tx
-            .send(Message::Binary(frame.wire_bytes.to_vec().into()))
-            .await
-            .is_ok()
-        {
-            last_sent_frame_id = frame.frame_id;
-            in_flight.push_back((frame.frame_id, Instant::now()));
-        } else {
-            return;
+    // If starting in JPEG mode and a cached frame is already available, send it right away.
+    if guard.transport() == TransportMode::Jpeg {
+        let initial_frame = frame_rx.borrow_and_update().clone();
+        if let Some(frame) = initial_frame {
+            if ws_tx
+                .send(Message::Binary(frame.wire_bytes.clone()))
+                .await
+                .is_ok()
+            {
+                last_sent_frame_id = frame.frame_id;
+                in_flight.push_back((frame.frame_id, Instant::now()));
+            } else {
+                return;
+            }
         }
     }
 
     loop {
-        // Expire stuck in-flight entries so a lost Ack never permanently stalls streaming.
+        // Expire stuck in-flight entries so a lost Ack never permanently stalls JPEG streaming.
         let now = Instant::now();
         while let Some((_, sent_at)) = in_flight.front() {
             if now.duration_since(*sent_at) > IN_FLIGHT_STALE_TIMEOUT {
@@ -146,8 +158,8 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
             }
         }
 
-        // Only wake on new frames when our in-flight pacing window has room.
-        let can_send_frame = in_flight.len() < MAX_IN_FLIGHT;
+        let jpeg_active = guard.transport() == TransportMode::Jpeg;
+        let can_send_frame = jpeg_active && in_flight.len() < MAX_IN_FLIGHT;
 
         tokio::select! {
             biased;
@@ -163,6 +175,7 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
             }
 
             _ = kick_rx.changed() => {
+                drop(active_webrtc.take());
                 let _ = send_json(&mut ws_tx, &ServerMessage::Error {
                     code: ErrorCode::Kicked,
                     message: "Disconnected by host".to_string(),
@@ -206,17 +219,67 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
                                             debug!(rtt_ms, q, fps, "adaptive quality adjusted");
                                             hub.apply_adaptive_quality(q, fps);
                                         }
-                                        // If a newer frame arrived while we were at MAX_IN_FLIGHT, send it immediately.
-                                        if in_flight.len() < MAX_IN_FLIGHT {
+                                        if guard.transport() == TransportMode::Jpeg
+                                            && in_flight.len() < MAX_IN_FLIGHT
+                                        {
                                             let next_frame = frame_rx.borrow_and_update().clone();
                                             if let Some(frame) = next_frame
                                                 && frame.frame_id != last_sent_frame_id
                                             {
-                                                if ws_tx.send(Message::Binary(frame.wire_bytes.to_vec().into())).await.is_err() {
+                                                if ws_tx.send(Message::Binary(frame.wire_bytes.clone())).await.is_err() {
                                                     break;
                                                 }
                                                 last_sent_frame_id = frame.frame_id;
                                                 in_flight.push_back((frame.frame_id, Instant::now()));
+                                            }
+                                        }
+                                    }
+                                    ClientMessage::WebrtcOffer { sdp } => {
+                                        if !hub.webrtc_enabled() {
+                                            guard.set_transport(TransportMode::Jpeg);
+                                            let _ = send_json(&mut ws_tx, &ServerMessage::Error {
+                                                code: ErrorCode::WebrtcFailed,
+                                                message: "WebRTC disabled on server; using JPEG".to_string(),
+                                            }).await;
+                                            continue;
+                                        }
+                                        drop(active_webrtc.take());
+                                        match start_webrtc_session(&sdp, Arc::clone(&hub), guard.handle()).await {
+                                            Ok((answer_sdp, session)) => {
+                                                active_webrtc = Some(session);
+                                                in_flight.clear();
+                                                if send_json(&mut ws_tx, &ServerMessage::WebrtcAnswer { sdp: answer_sdp }).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                            Err(err) => {
+                                                warn!("WebRTC SDP negotiation failed (falling back to JPEG): {err}");
+                                                guard.set_transport(TransportMode::Jpeg);
+                                                let _ = send_json(&mut ws_tx, &ServerMessage::Error {
+                                                    code: ErrorCode::WebrtcFailed,
+                                                    message: format!("WebRTC negotiation failed: {err}"),
+                                                }).await;
+                                            }
+                                        }
+                                    }
+                                    ClientMessage::SetTransport { mode } => {
+                                        match mode {
+                                            TransportMode::Jpeg => {
+                                                drop(active_webrtc.take());
+                                                in_flight.clear();
+                                                last_sent_frame_id = 0;
+                                                guard.set_transport(TransportMode::Jpeg);
+                                                hub.request_keyframe();
+                                            }
+                                            TransportMode::Webrtc => {
+                                                if hub.webrtc_enabled() {
+                                                    guard.set_transport(TransportMode::Webrtc);
+                                                } else {
+                                                    let _ = send_json(&mut ws_tx, &ServerMessage::Error {
+                                                        code: ErrorCode::WebrtcFailed,
+                                                        message: "WebRTC disabled on server".to_string(),
+                                                    }).await;
+                                                }
                                             }
                                         }
                                     }
@@ -281,7 +344,6 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
                         }
                     }
                     Err(tokio::sync::broadcast::error::RecvError::Lagged(_)) => {
-                        // Resync latest metadata + host status on lag.
                         if send_json(&mut ws_tx, &hub.stream_meta_message()).await.is_err() {
                             break;
                         }
@@ -301,7 +363,7 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
                 if let Some(frame) = maybe_frame
                     && frame.frame_id != last_sent_frame_id
                 {
-                    if ws_tx.send(Message::Binary(frame.wire_bytes.to_vec().into())).await.is_err() {
+                    if ws_tx.send(Message::Binary(frame.wire_bytes.clone())).await.is_err() {
                         break;
                     }
                     last_sent_frame_id = frame.frame_id;
@@ -324,6 +386,8 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, _guard: ViewerGuard
             }
         }
     }
+
+    drop(active_webrtc);
 }
 
 async fn send_json(
@@ -345,26 +409,21 @@ mod tests {
 
         assert_eq!(ctrl.effective_params(), (75, 30));
 
-        // High RTT starts timer, does not degrade immediately
         assert_eq!(ctrl.record_rtt(320.0, t0), None);
-        // After 2+ seconds of high RTT -> step 1 (Q55, 20fps)
         assert_eq!(
             ctrl.record_rtt(320.0, t0 + Duration::from_secs(3)),
             Some((55, 20))
         );
-        // Another 2+ seconds of high RTT -> step 2 (Q40, 15fps)
         assert_eq!(
             ctrl.record_rtt(320.0, t0 + Duration::from_secs(6)),
             Some((40, 15))
         );
 
-        // RTT drops below 100ms (takes a few EWMA samples to cross <100ms)
         let mut t = t0 + Duration::from_secs(7);
         for _ in 0..8 {
             let _ = ctrl.record_rtt(30.0, t);
             t += Duration::from_millis(200);
         }
-        // After 5+ seconds of low RTT -> recovers one step (Q55, 20fps)
         assert_eq!(
             ctrl.record_rtt(30.0, t + Duration::from_secs(6)),
             Some((55, 20))

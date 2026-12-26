@@ -2,7 +2,7 @@
 
 Single-binary Rust LAN screen streaming server for mobile browsers.
 
-Streams a Windows monitor or window over local Wi-Fi directly to Android Chrome or iOS Safari with zero mobile app installation, embedded web assets, QR/PIN authentication, and automatic idle suspension when no viewers are connected.
+Streams a Windows monitor or window over local Wi-Fi directly to Android Chrome or iOS Safari via low-latency **WebRTC H.264** (Windows Media Foundation hardware GPU encoder with software MFT & JPEG-over-WebSocket fallbacks), with zero mobile app installation, embedded web assets, QR/PIN authentication, and automatic idle suspension when no viewers are connected.
 
 ## Quick Start
 
@@ -14,10 +14,11 @@ Scan the terminal QR code from your phone on the same Wi-Fi network, or open the
 
 ### Common CLI Flags
 
+- `--codec <auto|h264|jpeg>` — Transport/codec mode (default `auto`: WebRTC H.264 with automatic JPEG fallback)
 - `--port <PORT>` — HTTP port (default `8787`, auto-increments if busy unless `--strict-port` is set)
 - `--ip <ADDR>` — Override advertised LAN IPv4 address
-- `--fps <N>` — Target max frames per second (default `30`)
-- `--quality <1-100>` — Initial JPEG quality (default `75`)
+- `--fps <N>` — Target max frames per second (default `60`)
+- `--quality <10-95>` — Initial quality level (maps to H.264 bitrate and JPEG quality, default `75`)
 - `--max-height <PX>` — Maximum output frame height (default `720`)
 - `--max-clients <N>` — Maximum simultaneous viewers (default `1`)
 - `--monitor <INDEX>` — Initial monitor index (0-based)
