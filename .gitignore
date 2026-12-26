@@ -1,0 +1,15 @@
+# Rust / Cargo
+/target
+Cargo.lock
+
+# RustRover / JetBrains
+.idea/
+*.iml
+
+# Benchmark & debug artifacts
+lanview_bench*.jpg
+*.log
+
+# OS files
+.DS_Store
+Thumbs.db

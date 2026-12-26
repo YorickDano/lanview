@@ -1,0 +1,281 @@
+use serde::{Deserialize, Serialize};
+use thiserror::Error;
+
+pub const PROTOCOL_VERSION: u8 = 1;
+pub const BINARY_HEADER_LEN: usize = 14;
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+#[repr(u8)]
+pub enum Codec {
+    Jpeg = 1,
+    WebP = 2,
+    H264 = 3,
+}
+
+impl TryFrom<u8> for Codec {
+    type Error = ProtocolError;
+
+    fn try_from(value: u8) -> Result<Self, Self::Error> {
+        match value {
+            1 => Ok(Self::Jpeg),
+            2 => Ok(Self::WebP),
+            3 => Ok(Self::H264),
+            other => Err(ProtocolError::UnknownCodec(other)),
+        }
+    }
+}
+
+#[derive(Debug, Error, PartialEq, Eq)]
+pub enum ProtocolError {
+    #[error("binary frame too short: expected at least {BINARY_HEADER_LEN} bytes, got {0}")]
+    FrameTooShort(usize),
+    #[error("unsupported protocol version: {0}")]
+    UnsupportedVersion(u8),
+    #[error("unknown codec id: {0}")]
+    UnknownCodec(u8),
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub struct BinaryFrameHeader {
+    pub version: u8,
+    pub codec: Codec,
+    pub frame_id: u32,
+    pub timestamp_ms: u64,
+}
+
+impl BinaryFrameHeader {
+    pub fn new(codec: Codec, frame_id: u32, timestamp_ms: u64) -> Self {
+        Self {
+            version: PROTOCOL_VERSION,
+            codec,
+            frame_id,
+            timestamp_ms,
+        }
+    }
+
+    pub fn encode_into(&self, dst: &mut [u8; BINARY_HEADER_LEN]) {
+        dst[0] = self.version;
+        dst[1] = self.codec as u8;
+        dst[2..6].copy_from_slice(&self.frame_id.to_be_bytes());
+        dst[6..14].copy_from_slice(&self.timestamp_ms.to_be_bytes());
+    }
+
+    pub fn decode(bytes: &[u8]) -> Result<(Self, &[u8]), ProtocolError> {
+        if bytes.len() < BINARY_HEADER_LEN {
+            return Err(ProtocolError::FrameTooShort(bytes.len()));
+        }
+        let version = bytes[0];
+        if version != PROTOCOL_VERSION {
+            return Err(ProtocolError::UnsupportedVersion(version));
+        }
+        let codec = Codec::try_from(bytes[1])?;
+        let frame_id = u32::from_be_bytes([bytes[2], bytes[3], bytes[4], bytes[5]]);
+        let timestamp_ms = u64::from_be_bytes([
+            bytes[6], bytes[7], bytes[8], bytes[9], bytes[10], bytes[11], bytes[12], bytes[13],
+        ]);
+        Ok((
+            Self {
+                version,
+                codec,
+                frame_id,
+                timestamp_ms,
+            },
+            &bytes[BINARY_HEADER_LEN..],
+        ))
+    }
+}
+
+/// Encodes a complete wire binary media frame (14-byte big-endian header + payload)
+/// into a reusable buffer without extra intermediate allocations.
+pub fn write_binary_frame(header: &BinaryFrameHeader, payload: &[u8], out: &mut Vec<u8>) {
+    out.clear();
+    out.reserve(BINARY_HEADER_LEN + payload.len());
+    let mut hdr = [0u8; BINARY_HEADER_LEN];
+    header.encode_into(&mut hdr);
+    out.extend_from_slice(&hdr);
+    out.extend_from_slice(payload);
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MonitorInfo {
+    pub id: usize,
+    pub name: String,
+    pub width: u32,
+    pub height: u32,
+    pub is_primary: bool,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum StreamMode {
+    ViewOnly,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum HostState {
+    Active,
+    Paused,
+    Locked,
+    Reconnecting,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+#[serde(rename_all = "snake_case")]
+pub enum ErrorCode {
+    ReadOnlyMode,
+    InvalidConfig,
+    Kicked,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ServerMessage {
+    StreamMeta {
+        protocol_version: u8,
+        mode: StreamMode,
+        active_monitor_id: usize,
+        width: u32,
+        height: u32,
+        monitors: Vec<MonitorInfo>,
+    },
+    HostStatus {
+        state: HostState,
+        #[serde(skip_serializing_if = "Option::is_none")]
+        message: Option<String>,
+    },
+    Pong {
+        client_ts: u64,
+        server_fps: f32,
+        quality: u8,
+    },
+    Error {
+        code: ErrorCode,
+        message: String,
+    },
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "type", rename_all = "snake_case")]
+pub enum ClientMessage {
+    Ack {
+        frame_id: u32,
+    },
+    SetConfig {
+        #[serde(default)]
+        max_height: Option<u32>,
+        #[serde(default)]
+        max_fps: Option<u32>,
+        #[serde(default)]
+        quality: Option<u8>,
+        #[serde(default)]
+        monitor_id: Option<usize>,
+    },
+    Ping {
+        client_ts: u64,
+    },
+    InputEvent {
+        #[serde(default)]
+        payload: serde_json::Value,
+    },
+}
+
+/// Evaluates whether a client message is rejected by MVP read-only mode.
+pub fn reject_if_read_only(msg: &ClientMessage) -> Option<ServerMessage> {
+    match msg {
+        ClientMessage::InputEvent { .. } => Some(ServerMessage::Error {
+            code: ErrorCode::ReadOnlyMode,
+            message: "Remote input is disabled in view-only mode".to_string(),
+        }),
+        _ => None,
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn binary_frame_roundtrip() {
+        let header = BinaryFrameHeader::new(Codec::Jpeg, 4210, 1_735_210_000_123);
+        let payload = [0xFFu8, 0xD8, 0xFF, 0xE0, 0x00, 0x10];
+        let mut wire = Vec::new();
+        write_binary_frame(&header, &payload, &mut wire);
+
+        assert_eq!(wire.len(), BINARY_HEADER_LEN + payload.len());
+        let (decoded, decoded_payload) = BinaryFrameHeader::decode(&wire).expect("valid frame");
+        assert_eq!(decoded, header);
+        assert_eq!(decoded_payload, payload);
+    }
+
+    #[test]
+    fn binary_frame_rejects_short_and_bad_version() {
+        assert_eq!(
+            BinaryFrameHeader::decode(&[1, 1, 0]),
+            Err(ProtocolError::FrameTooShort(3))
+        );
+        let mut bad_ver = [0u8; BINARY_HEADER_LEN];
+        bad_ver[0] = 99;
+        bad_ver[1] = 1;
+        assert_eq!(
+            BinaryFrameHeader::decode(&bad_ver),
+            Err(ProtocolError::UnsupportedVersion(99))
+        );
+    }
+
+    #[test]
+    fn client_messages_parse_and_input_event_rejected() {
+        let ack: ClientMessage =
+            serde_json::from_str(r#"{"type":"ack","frame_id":4210}"#).expect("ack");
+        assert_eq!(ack, ClientMessage::Ack { frame_id: 4210 });
+        assert!(reject_if_read_only(&ack).is_none());
+
+        let cfg: ClientMessage = serde_json::from_str(
+            r#"{"type":"set_config","max_height":720,"max_fps":30,"quality":75,"monitor_id":0}"#,
+        )
+        .expect("set_config");
+        assert_eq!(
+            cfg,
+            ClientMessage::SetConfig {
+                max_height: Some(720),
+                max_fps: Some(30),
+                quality: Some(75),
+                monitor_id: Some(0),
+            }
+        );
+
+        let input: ClientMessage =
+            serde_json::from_str(r#"{"type":"input_event","payload":{"kind":"click","x":0.5}}"#)
+                .expect("input_event");
+        let err = reject_if_read_only(&input).expect("must reject input_event");
+        assert!(matches!(
+            err,
+            ServerMessage::Error {
+                code: ErrorCode::ReadOnlyMode,
+                ..
+            }
+        ));
+    }
+
+    #[test]
+    fn server_messages_serialize_expected_shape() {
+        let meta = ServerMessage::StreamMeta {
+            protocol_version: PROTOCOL_VERSION,
+            mode: StreamMode::ViewOnly,
+            active_monitor_id: 0,
+            width: 1280,
+            height: 720,
+            monitors: vec![MonitorInfo {
+                id: 0,
+                name: "Primary (2560x1440)".into(),
+                width: 2560,
+                height: 1440,
+                is_primary: true,
+            }],
+        };
+        let json: serde_json::Value = serde_json::to_value(&meta).expect("serialize");
+        assert_eq!(json["type"], "stream_meta");
+        assert_eq!(json["mode"], "view_only");
+        assert_eq!(json["monitors"][0]["is_primary"], true);
+    }
+}
