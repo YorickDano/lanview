@@ -84,7 +84,7 @@ fn build_rtc_and_accept_offer(
     let mut rtc = Rtc::builder()
         .clear_codecs()
         .enable_h264(true)
-        .build();
+        .build(Instant::now());
 
     let mut primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
     let mut added_ips: Vec<Ipv4Addr> = Vec::new();
@@ -384,7 +384,10 @@ a=candidate:2 1 tcp 1518280447 192.168.1.15 9 typ host tcptype active generation
         let server_addr = server_udp.local_addr().unwrap();
 
         // Client (simulating mobile browser): Full ICE, offers recvonly H.264
-        let mut client = Rtc::builder().clear_codecs().enable_h264(true).build();
+        let mut client = Rtc::builder()
+            .clear_codecs()
+            .enable_h264(true)
+            .build(Instant::now());
         client.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
         let mut api = client.sdp_api();
         let _mid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
