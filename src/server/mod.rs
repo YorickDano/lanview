@@ -283,6 +283,7 @@ mod tests {
             vec![],
             true,
             vec![Ipv4Addr::new(192, 168, 1, 42)],
+            false,
         );
         let router = build_router(AppState {
             auth: Arc::clone(&auth),

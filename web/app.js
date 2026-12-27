@@ -22,14 +22,29 @@
   const videoEl = document.getElementById('video');
   const canvas = document.getElementById('screen');
   const ctx = canvas.getContext('2d', { alpha: false, desynchronized: true });
+  const touchFeedback = document.getElementById('touch-feedback');
 
   const statusOverlay = document.getElementById('status-overlay');
   const statusSpinner = document.getElementById('status-spinner');
   const statusText = document.getElementById('status-text');
+  const toastEl = document.getElementById('toast');
+
+  const controlDock = document.getElementById('control-dock');
+  const btnInputMode = document.getElementById('btn-input-mode');
+  const btnKeyboard = document.getElementById('btn-keyboard');
+  const btnDockHud = document.getElementById('btn-dock-hud');
+
+  const keyboardBar = document.getElementById('keyboard-bar');
+  const kbdInput = document.getElementById('kbd-input');
+  const btnKbdClose = document.getElementById('btn-kbd-close');
+  const kbdKeyBtns = Array.from(document.querySelectorAll('.kbd-btn[data-key]'));
+  const kbdModBtns = Array.from(document.querySelectorAll('.kbd-btn[data-mod]'));
+  const kbdComboBtns = Array.from(document.querySelectorAll('.kbd-btn[data-combo]'));
 
   const hud = document.getElementById('hud');
   const connDot = document.getElementById('conn-dot');
   const statsText = document.getElementById('stats-text');
+  const btnFullscreen = document.getElementById('btn-fullscreen');
   const btnTransport = document.getElementById('btn-transport');
   const btnResetZoom = document.getElementById('btn-reset-zoom');
   const btnHideHud = document.getElementById('btn-hide-hud');
@@ -51,6 +66,24 @@
   let preferredTransport = 'webrtc'; // 'webrtc' | 'jpeg'
   let activeTransport = 'jpeg';      // 'webrtc' | 'jpeg'
   let hostBlanked = false;
+  let streamMode = 'view_only';      // 'view_only' | 'control'
+  let inputMode = 'touch';           // 'touch' | 'trackpad' | 'pan'
+  let keyboardOpen = false;
+  let composingText = false;
+  const stickyMods = new Set();      // 'control' | 'alt' | 'shift' | 'meta'
+  const KBD_SENTINEL = '\u200B';
+  let toastTimer = null;
+
+  function showToast(text, durationMs = 3600) {
+    if (!toastEl) return;
+    toastEl.textContent = text;
+    toastEl.classList.remove('hidden');
+    if (toastTimer) clearTimeout(toastTimer);
+    toastTimer = setTimeout(() => {
+      toastTimer = null;
+      toastEl.classList.add('hidden');
+    }, durationMs);
+  }
 
   // JPEG decoding pipeline (latest-frame-only, zero GPU leak)
   let decoding = false;
@@ -78,6 +111,9 @@
   let hudTimer = null;
 
   function showPinScreen(message) {
+    cancelTouchSession();
+    closeKeyboard(false);
+    controlDock.classList.add('hidden');
     viewerScreen.classList.add('hidden');
     pinScreen.classList.remove('hidden');
     if (message) {
@@ -149,13 +185,107 @@
 
   function updateTelemetryUi() {
     const tag = activeTransport === 'webrtc' ? 'H.264' : 'JPEG';
-    const parts = [tag, `${clientFps} fps`];
+    const parts = [tag];
+    if (streamMode === 'control') parts.push('CTRL');
+    parts.push(`${clientFps} fps`);
     if (rttMs !== null) parts.push(`${Math.round(rttMs)} ms`);
     parts.push(`${kbps} KB/s`);
     if (streamWidth > 0 && streamHeight > 0) {
       parts.push(`${streamWidth}x${streamHeight}`);
     }
     statsText.textContent = parts.join(' | ');
+  }
+
+  function sendInput(payload) {
+    if (streamMode !== 'control' || hostBlanked) return;
+    sendControl({ type: 'input_event', payload });
+  }
+
+  function releaseAllRemoteInput() {
+    clearStickyMods(false);
+    if (ws && ws.readyState === WebSocket.OPEN && streamMode === 'control') {
+      sendControl({ type: 'input_event', payload: { kind: 'release_all' } });
+    }
+  }
+
+  function syncDockPosition() {
+    if (streamMode !== 'control' || keyboardOpen) {
+      controlDock.classList.add('hidden');
+      return;
+    }
+    controlDock.classList.remove('hidden');
+    controlDock.classList.toggle('hud-open', !hud.classList.contains('hud-hidden'));
+  }
+
+  function syncControlUi() {
+    if (streamMode !== 'control') {
+      cancelTouchSession();
+      closeKeyboard(false);
+      controlDock.classList.add('hidden');
+      updateTelemetryUi();
+      return;
+    }
+    const label =
+      inputMode === 'touch' ? 'Touch' :
+      inputMode === 'trackpad' ? 'Trackpad' :
+      'Pan';
+    btnInputMode.textContent = label;
+    btnInputMode.classList.toggle('active', inputMode !== 'pan');
+    btnKeyboard.classList.toggle('active', keyboardOpen);
+    syncDockPosition();
+    updateTelemetryUi();
+  }
+
+  function showTouchRipple(clientX, clientY, isRightClick) {
+    if (!touchFeedback) return;
+    const dot = document.createElement('span');
+    dot.className = isRightClick ? 'touch-ripple touch-ripple-right' : 'touch-ripple';
+    dot.style.left = `${clientX}px`;
+    dot.style.top = `${clientY}px`;
+    touchFeedback.appendChild(dot);
+    const remove = () => {
+      if (dot.parentNode) dot.parentNode.removeChild(dot);
+    };
+    dot.addEventListener('animationend', remove, { once: true });
+    setTimeout(remove, 400);
+  }
+
+  function clientToNormalized(clientX, clientY) {
+    const el = activeTransport === 'webrtc' ? videoEl : canvas;
+    const mediaW = activeTransport === 'webrtc'
+      ? (videoEl.videoWidth || streamWidth)
+      : (canvas.width || streamWidth);
+    const mediaH = activeTransport === 'webrtc'
+      ? (videoEl.videoHeight || streamHeight)
+      : (canvas.height || streamHeight);
+    if (!mediaW || !mediaH) return null;
+
+    const rect = el.getBoundingClientRect();
+    if (rect.width <= 0 || rect.height <= 0) return null;
+
+    const elAspect = rect.width / rect.height;
+    const mediaAspect = mediaW / mediaH;
+    let contentLeft = rect.left;
+    let contentTop = rect.top;
+    let contentW = rect.width;
+    let contentH = rect.height;
+
+    if (elAspect > mediaAspect) {
+      contentW = rect.height * mediaAspect;
+      contentLeft = rect.left + (rect.width - contentW) / 2;
+    } else if (elAspect < mediaAspect) {
+      contentH = rect.width / mediaAspect;
+      contentTop = rect.top + (rect.height - contentH) / 2;
+    }
+
+    const rawX = (clientX - contentLeft) / contentW;
+    const rawY = (clientY - contentTop) / contentH;
+    const inside = rawX >= 0 && rawX <= 1 && rawY >= 0 && rawY <= 1;
+    return {
+      x: Math.min(1, Math.max(0, rawX)),
+      y: Math.min(1, Math.max(0, rawY)),
+      inside,
+    };
   }
 
   setInterval(async () => {
@@ -343,6 +473,8 @@
   }
 
   function cleanupWs() {
+    cancelTouchSession();
+    clearStickyMods(false);
     closeWebRtc();
     if (pingTimer) {
       clearInterval(pingTimer);
@@ -405,6 +537,8 @@
     ws.onerror = () => {};
 
     ws.onclose = async (ev) => {
+      cancelTouchSession();
+      clearStickyMods(false);
       closeWebRtc();
       if (pingTimer) {
         clearInterval(pingTimer);
@@ -450,6 +584,7 @@
       case 'stream_meta': {
         const firstNegotiation = !pc && activeTransport !== 'webrtc';
         serverWebrtcEnabled = !!msg.webrtc_enabled;
+        streamMode = msg.mode === 'control' ? 'control' : 'view_only';
         streamWidth = msg.width || streamWidth;
         streamHeight = msg.height || streamHeight;
         if (streamWidth > 0 && streamHeight > 0) {
@@ -460,6 +595,7 @@
         }
         populateMonitors(msg.monitors || [], msg.active_monitor_id);
         updateTransportButton();
+        syncControlUi();
 
         if (firstNegotiation) {
           if (serverWebrtcEnabled && preferredTransport === 'webrtc') {
@@ -492,12 +628,14 @@
           }
         } else if (msg.state === 'paused') {
           hostBlanked = true;
+          cancelTouchSession();
           clearCanvas();
           syncMediaVisibility();
           setConnDot('connecting');
           setStatusOverlay(true, msg.message || 'Stream paused by host', false);
         } else if (msg.state === 'locked') {
           hostBlanked = true;
+          cancelTouchSession();
           clearCanvas();
           syncMediaVisibility();
           setConnDot('connecting');
@@ -526,6 +664,11 @@
           showPinScreen(msg.message || 'Disconnected by host.');
         } else if (msg.code === 'webrtc_failed') {
           activateJpegFallback(msg.message);
+        } else if (msg.code === 'read_only_mode') {
+          streamMode = 'view_only';
+          syncControlUi();
+        } else if (msg.code === 'input_blocked') {
+          showToast(msg.message || 'Blocked by Windows (Admin window in focus). Run lanview as Admin.');
         }
         break;
       }
@@ -604,11 +747,13 @@
   // --- HUD Visibility & Controls ---
   function showHudTemporary() {
     hud.classList.remove('hud-hidden');
+    syncDockPosition();
     resetHudHideTimer();
   }
 
   function hideHud() {
     hud.classList.add('hud-hidden');
+    syncDockPosition();
     if (hudTimer) {
       clearTimeout(hudTimer);
       hudTimer = null;
@@ -627,6 +772,7 @@
     if (hudTimer) clearTimeout(hudTimer);
     hudTimer = setTimeout(() => {
       hud.classList.add('hud-hidden');
+      syncDockPosition();
     }, 3000);
   }
 
@@ -634,6 +780,287 @@
     e.stopPropagation();
     hideHud();
   });
+
+  // --- Fullscreen Toggle ---
+  const fsEl = document.documentElement;
+  const canFullscreen = !!(fsEl.requestFullscreen || fsEl.webkitRequestFullscreen);
+
+  function isFullscreen() {
+    return !!(document.fullscreenElement || document.webkitFullscreenElement);
+  }
+
+  function updateFullscreenButton() {
+    if (!canFullscreen || !btnFullscreen) return;
+    btnFullscreen.classList.remove('hidden');
+    btnFullscreen.textContent = isFullscreen() ? 'Exit' : 'Full';
+  }
+
+  if (canFullscreen && btnFullscreen) {
+    updateFullscreenButton();
+    btnFullscreen.addEventListener('click', (e) => {
+      e.stopPropagation();
+      if (isFullscreen()) {
+        const exit = document.exitFullscreen || document.webkitExitFullscreen;
+        if (exit) Promise.resolve(exit.call(document)).catch(() => {});
+      } else {
+        const req = fsEl.requestFullscreen || fsEl.webkitRequestFullscreen;
+        if (req) Promise.resolve(req.call(fsEl)).catch(() => {});
+      }
+      resetHudHideTimer();
+    });
+    document.addEventListener('fullscreenchange', updateFullscreenButton);
+    document.addEventListener('webkitfullscreenchange', updateFullscreenButton);
+  }
+
+  // --- Floating Control Dock & Virtual Keyboard ---
+  controlDock.addEventListener('pointerdown', (e) => e.stopPropagation());
+  keyboardBar.addEventListener('pointerdown', (e) => e.stopPropagation());
+
+  btnDockHud.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleHud();
+  });
+
+  btnInputMode.addEventListener('click', (e) => {
+    e.stopPropagation();
+    cancelTouchSession();
+    releaseAllRemoteInput();
+    inputMode =
+      inputMode === 'touch' ? 'trackpad' :
+      inputMode === 'trackpad' ? 'pan' :
+      'touch';
+    syncControlUi();
+  });
+
+  function updateKeyboardBarOffset() {
+    if (!keyboardOpen) {
+      keyboardBar.style.bottom = '0px';
+      return;
+    }
+    const vv = window.visualViewport;
+    if (vv) {
+      const inset = Math.max(0, window.innerHeight - (vv.height + vv.offsetTop));
+      keyboardBar.style.bottom = `${inset}px`;
+    } else {
+      keyboardBar.style.bottom = '0px';
+    }
+  }
+
+  function resetKbdSentinel() {
+    kbdInput.value = KBD_SENTINEL;
+    try {
+      kbdInput.setSelectionRange(1, 1);
+    } catch (_) {}
+  }
+
+  function openKeyboard() {
+    if (streamMode !== 'control') return;
+    cancelTouchSession();
+    activePointers.clear();
+    keyboardOpen = true;
+    keyboardBar.classList.remove('hidden');
+    hideHud();
+    syncControlUi();
+    resetKbdSentinel();
+    // Must focus synchronously inside user gesture for iOS Safari.
+    kbdInput.focus({ preventScroll: true });
+    updateKeyboardBarOffset();
+  }
+
+  function closeKeyboard(sendRelease = true) {
+    if (!keyboardOpen) return;
+    keyboardOpen = false;
+    composingText = false;
+    keyboardBar.classList.add('hidden');
+    keyboardBar.style.bottom = '0px';
+    kbdInput.blur();
+    clearStickyMods();
+    activePointers.clear();
+    if (sendRelease) {
+      releaseAllRemoteInput();
+    }
+    syncControlUi();
+  }
+
+  function clearStickyMods() {
+    if (stickyMods.size === 0) return;
+    stickyMods.clear();
+    kbdModBtns.forEach((b) => b.classList.remove('active'));
+  }
+
+  function sendKeyComboAtomic(keys) {
+    const unique = [];
+    for (const k of keys) {
+      if (k && !unique.includes(k)) unique.push(k);
+    }
+    if (unique.length === 0) return;
+    sendInput({ kind: 'key_combo', keys: unique });
+  }
+
+  function sendKeyTap(code) {
+    // Wrap any locally toggled sticky modifiers into ONE atomic SendInput batch
+    // so modifiers can never remain stuck if Windows launches an elevated window (e.g. Task Manager).
+    const keys = [...stickyMods, code];
+    sendKeyComboAtomic(keys);
+    clearStickyMods();
+  }
+
+  function sendMouseClickAtomic(button, pt) {
+    const mods = Array.from(stickyMods);
+    const payload = { kind: 'mouse_click', button };
+    if (pt) {
+      payload.x = pt.x;
+      payload.y = pt.y;
+    }
+    if (mods.length > 0) {
+      payload.modifiers = mods;
+    }
+    sendInput(payload);
+    clearStickyMods();
+  }
+
+  function asciiCharToRemoteKey(ch) {
+    const lower = ch.toLowerCase();
+    if (lower >= 'a' && lower <= 'z') return `key_${lower}`;
+    if (lower >= '0' && lower <= '9') return `digit_${lower}`;
+    if (lower === ' ') return 'space';
+    return null;
+  }
+
+  function domKeyToRemoteKey(key) {
+    switch (key) {
+      case 'Enter': return 'enter';
+      case 'Backspace': return 'backspace';
+      case 'Tab': return 'tab';
+      case 'Escape': return 'escape';
+      case 'Delete': return 'delete';
+      case 'ArrowUp': return 'arrow_up';
+      case 'ArrowDown': return 'arrow_down';
+      case 'ArrowLeft': return 'arrow_left';
+      case 'ArrowRight': return 'arrow_right';
+      case 'Home': return 'home';
+      case 'End': return 'end';
+      case 'PageUp': return 'page_up';
+      case 'PageDown': return 'page_down';
+      default: return null;
+    }
+  }
+
+  btnKeyboard.addEventListener('click', (e) => {
+    e.stopPropagation();
+    if (keyboardOpen) {
+      closeKeyboard(true);
+    } else {
+      openKeyboard();
+    }
+  });
+
+  btnKbdClose.addEventListener('click', (e) => {
+    e.stopPropagation();
+    closeKeyboard(true);
+  });
+
+  for (const btn of kbdKeyBtns) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const code = btn.dataset.key;
+      if (!code) return;
+      sendKeyTap(code);
+      if (keyboardOpen) kbdInput.focus({ preventScroll: true });
+    });
+  }
+
+  for (const btn of kbdModBtns) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const mod = btn.dataset.mod;
+      if (!mod) return;
+      if (stickyMods.has(mod)) {
+        stickyMods.delete(mod);
+        btn.classList.remove('active');
+      } else {
+        stickyMods.add(mod);
+        btn.classList.add('active');
+      }
+      if (keyboardOpen) kbdInput.focus({ preventScroll: true });
+    });
+  }
+
+  for (const btn of kbdComboBtns) {
+    btn.addEventListener('click', (e) => {
+      e.stopPropagation();
+      const parts = (btn.dataset.combo || '').split('+').filter(Boolean);
+      if (parts.length === 0) return;
+      sendKeyComboAtomic([...stickyMods, ...parts]);
+      clearStickyMods();
+      if (keyboardOpen) kbdInput.focus({ preventScroll: true });
+    });
+  }
+
+  function hasNonShiftStickyMod() {
+    return stickyMods.has('control') || stickyMods.has('alt') || stickyMods.has('meta');
+  }
+
+  function flushCommittedText(raw) {
+    const clean = raw.replace(/\u200B/g, '');
+    if (!clean) return;
+    if (hasNonShiftStickyMod() && clean.length === 1) {
+      const mapped = asciiCharToRemoteKey(clean);
+      if (mapped) {
+        sendKeyTap(mapped);
+        return;
+      }
+    }
+    sendInput({ kind: 'text', value: clean });
+    clearStickyMods();
+  }
+
+  kbdInput.addEventListener('compositionstart', () => {
+    composingText = true;
+  });
+
+  kbdInput.addEventListener('compositionend', () => {
+    composingText = false;
+    flushCommittedText(kbdInput.value);
+    resetKbdSentinel();
+  });
+
+  kbdInput.addEventListener('keydown', (e) => {
+    if (composingText) return;
+    const special = domKeyToRemoteKey(e.key);
+    if (special) {
+      e.preventDefault();
+      sendKeyTap(special);
+      resetKbdSentinel();
+      return;
+    }
+    if (hasNonShiftStickyMod() && e.key && e.key.length === 1) {
+      const mapped = asciiCharToRemoteKey(e.key);
+      if (mapped) {
+        e.preventDefault();
+        sendKeyTap(mapped);
+        resetKbdSentinel();
+      }
+    }
+  });
+
+  kbdInput.addEventListener('input', () => {
+    if (composingText) return;
+    const val = kbdInput.value;
+    if (val === '') {
+      // Android Gboard soft Backspace deleted sentinel without emitting keydown('Backspace').
+      sendKeyTap('backspace');
+      resetKbdSentinel();
+      return;
+    }
+    flushCommittedText(val);
+    resetKbdSentinel();
+  });
+
+  if (window.visualViewport) {
+    window.visualViewport.addEventListener('resize', updateKeyboardBarOffset);
+    window.visualViewport.addEventListener('scroll', updateKeyboardBarOffset);
+  }
 
   btnResetZoom.addEventListener('click', (e) => {
     e.stopPropagation();
@@ -705,7 +1132,7 @@
     resetHudHideTimer();
   });
 
-  // --- Pinch-to-Zoom, Pan, Double-Tap Reset & Tap HUD Toggle ---
+  // --- Pinch-to-Zoom, Pan, Direct Touch Control & Trackpad ---
   function clampTransform() {
     scale = Math.min(5, Math.max(1, scale));
     if (scale <= 1.01) {
@@ -741,6 +1168,85 @@
   let lastTapTime = 0;
   let singleTapTimer = null;
 
+  // Direct-touch & trackpad gesture state
+  const LONG_PRESS_MS = 450;
+  const DRAG_THRESHOLD_PX = 10;
+  let longPressTimer = null;
+  let touchSession = null;
+  let twoFingerState = null;
+  let pendingMovePt = null;
+  let pendingRelDx = 0;
+  let pendingRelDy = 0;
+  let moveRafId = null;
+
+  function scheduleMoveFlush() {
+    if (moveRafId !== null) return;
+    moveRafId = requestAnimationFrame(() => {
+      moveRafId = null;
+      if (pendingMovePt) {
+        const pt = pendingMovePt;
+        pendingMovePt = null;
+        sendInput({ kind: 'mouse_move', x: pt.x, y: pt.y });
+      }
+      if (pendingRelDx !== 0 || pendingRelDy !== 0) {
+        const dx = Math.round(pendingRelDx);
+        const dy = Math.round(pendingRelDy);
+        pendingRelDx = 0;
+        pendingRelDy = 0;
+        if (dx !== 0 || dy !== 0) {
+          sendInput({ kind: 'mouse_move_rel', dx, dy });
+        }
+      }
+    });
+  }
+
+  function flushPendingMovesNow() {
+    if (moveRafId !== null) {
+      cancelAnimationFrame(moveRafId);
+      moveRafId = null;
+    }
+    if (pendingMovePt) {
+      const pt = pendingMovePt;
+      pendingMovePt = null;
+      sendInput({ kind: 'mouse_move', x: pt.x, y: pt.y });
+    }
+    if (pendingRelDx !== 0 || pendingRelDy !== 0) {
+      const dx = Math.round(pendingRelDx);
+      const dy = Math.round(pendingRelDy);
+      pendingRelDx = 0;
+      pendingRelDy = 0;
+      if (dx !== 0 || dy !== 0) {
+        sendInput({ kind: 'mouse_move_rel', dx, dy });
+      }
+    }
+  }
+
+  function clearLongPressTimer() {
+    if (longPressTimer) {
+      clearTimeout(longPressTimer);
+      longPressTimer = null;
+    }
+  }
+
+  function cancelTouchSession() {
+    clearLongPressTimer();
+    flushPendingMovesNow();
+    if (touchSession && touchSession.phase === 'dragging' && touchSession.mode === 'touch') {
+      sendInput({
+        kind: 'mouse_up',
+        button: 'left',
+        x: touchSession.lastPt.x,
+        y: touchSession.lastPt.y,
+      });
+    }
+    touchSession = null;
+    twoFingerState = null;
+  }
+
+  function isControlGestureActive() {
+    return streamMode === 'control' && !hostBlanked && inputMode !== 'pan';
+  }
+
   function pointerDistance(a, b) {
     return Math.hypot(a.x - b.x, a.y - b.y);
   }
@@ -749,18 +1255,118 @@
     return { x: (a.x + b.x) / 2, y: (a.y + b.y) / 2 };
   }
 
+  function applyPinchZoomAndPan(p1, p2) {
+    const dist = pointerDistance(p1, p2);
+    const mid = pointerMidpoint(p1, p2);
+    if (lastPinchDist > 0 && lastPinchMid) {
+      const factor = dist / lastPinchDist;
+      const prevScale = scale;
+      const nextScale = Math.min(5, Math.max(1, prevScale * factor));
+      const ratio = nextScale / prevScale;
+
+      const cx = viewport.clientWidth / 2;
+      const cy = viewport.clientHeight / 2;
+      tx = (tx - (mid.x - cx)) * ratio + (mid.x - cx) + (mid.x - lastPinchMid.x);
+      ty = (ty - (mid.y - cy)) * ratio + (mid.y - cy) + (mid.y - lastPinchMid.y);
+      scale = nextScale;
+      clampTransform();
+    }
+    lastPinchDist = dist;
+    lastPinchMid = mid;
+  }
+
   viewport.addEventListener('pointerdown', (e) => {
     viewport.setPointerCapture(e.pointerId);
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
+    if (!isControlGestureActive()) {
+      if (activePointers.size === 1) {
+        dragStart = { x: e.clientX, y: e.clientY, tx, ty };
+        movedDuringGesture = false;
+      } else if (activePointers.size === 2) {
+        const [p1, p2] = Array.from(activePointers.values());
+        lastPinchDist = pointerDistance(p1, p2);
+        lastPinchMid = pointerMidpoint(p1, p2);
+        movedDuringGesture = true;
+      }
+      return;
+    }
+
+    // Active remote control mode ('touch' or 'trackpad')
     if (activePointers.size === 1) {
-      dragStart = { x: e.clientX, y: e.clientY, tx, ty };
-      movedDuringGesture = false;
+      if (inputMode === 'touch') {
+        const pt = clientToNormalized(e.clientX, e.clientY);
+        if (!pt || !pt.inside) {
+          touchSession = null;
+          return;
+        }
+        touchSession = {
+          mode: 'touch',
+          phase: 'pending',
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          startPt: pt,
+          lastPt: pt,
+        };
+        clearLongPressTimer();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null;
+          if (!touchSession || touchSession.phase !== 'pending' || activePointers.size !== 1) return;
+          touchSession.phase = 'long_pressed';
+          sendMouseClickAtomic('right', touchSession.startPt);
+          showTouchRipple(touchSession.startX, touchSession.startY, true);
+          if (navigator.vibrate) navigator.vibrate(25);
+        }, LONG_PRESS_MS);
+      } else {
+        // Trackpad mode
+        touchSession = {
+          mode: 'trackpad',
+          phase: 'pending',
+          pointerId: e.pointerId,
+          startX: e.clientX,
+          startY: e.clientY,
+          lastX: e.clientX,
+          lastY: e.clientY,
+        };
+        clearLongPressTimer();
+        longPressTimer = setTimeout(() => {
+          longPressTimer = null;
+          if (!touchSession || touchSession.phase !== 'pending' || activePointers.size !== 1) return;
+          touchSession.phase = 'long_pressed';
+          sendMouseClickAtomic('right', null);
+          showTouchRipple(touchSession.startX, touchSession.startY, true);
+          if (navigator.vibrate) navigator.vibrate(25);
+        }, LONG_PRESS_MS);
+      }
     } else if (activePointers.size === 2) {
+      // Transition cleanly into 2-finger gesture; cancel any pending/active 1-finger action.
+      clearLongPressTimer();
+      if (touchSession && touchSession.phase === 'dragging' && touchSession.mode === 'touch') {
+        flushPendingMovesNow();
+        sendInput({
+          kind: 'mouse_up',
+          button: 'left',
+          x: touchSession.lastPt.x,
+          y: touchSession.lastPt.y,
+        });
+      }
+      touchSession = null;
+
       const [p1, p2] = Array.from(activePointers.values());
-      lastPinchDist = pointerDistance(p1, p2);
-      lastPinchMid = pointerMidpoint(p1, p2);
-      movedDuringGesture = true;
+      const dist = pointerDistance(p1, p2);
+      const mid = pointerMidpoint(p1, p2);
+      lastPinchDist = dist;
+      lastPinchMid = mid;
+      twoFingerState = {
+        mode: scale > 1.05 ? 'zoom_pan' : 'undecided',
+        initialDist: dist,
+        initialMid: mid,
+        lastMid: mid,
+        scrollAccumX: 0,
+        scrollAccumY: 0,
+        moved: false,
+      };
     }
   });
 
@@ -768,36 +1374,114 @@
     if (!activePointers.has(e.pointerId)) return;
     activePointers.set(e.pointerId, { x: e.clientX, y: e.clientY });
 
-    if (activePointers.size === 2) {
+    if (!isControlGestureActive()) {
+      if (activePointers.size === 2) {
+        const [p1, p2] = Array.from(activePointers.values());
+        applyPinchZoomAndPan(p1, p2);
+        movedDuringGesture = true;
+      } else if (activePointers.size === 1 && dragStart) {
+        const dx = e.clientX - dragStart.x;
+        const dy = e.clientY - dragStart.y;
+        if (Math.hypot(dx, dy) > 8) {
+          movedDuringGesture = true;
+        }
+        if (scale > 1.01) {
+          tx = dragStart.tx + dx;
+          ty = dragStart.ty + dy;
+          clampTransform();
+        }
+      }
+      return;
+    }
+
+    // 2-finger gesture: pinch zoom/pan vs scroll
+    if (activePointers.size === 2 && twoFingerState) {
       const [p1, p2] = Array.from(activePointers.values());
       const dist = pointerDistance(p1, p2);
       const mid = pointerMidpoint(p1, p2);
-      if (lastPinchDist > 0 && lastPinchMid) {
-        const factor = dist / lastPinchDist;
-        const prevScale = scale;
-        const nextScale = Math.min(5, Math.max(1, prevScale * factor));
-        const ratio = nextScale / prevScale;
+      const dDist = Math.abs(dist - twoFingerState.initialDist);
+      const dMid = Math.hypot(mid.x - twoFingerState.initialMid.x, mid.y - twoFingerState.initialMid.y);
 
-        const cx = viewport.clientWidth / 2;
-        const cy = viewport.clientHeight / 2;
-        tx = (tx - (mid.x - cx)) * ratio + (mid.x - cx) + (mid.x - lastPinchMid.x);
-        ty = (ty - (mid.y - cy)) * ratio + (mid.y - cy) + (mid.y - lastPinchMid.y);
-        scale = nextScale;
-        clampTransform();
+      if (dDist > 10 || dMid > 10) {
+        twoFingerState.moved = true;
       }
-      lastPinchDist = dist;
-      lastPinchMid = mid;
-      movedDuringGesture = true;
-    } else if (activePointers.size === 1 && dragStart) {
-      const dx = e.clientX - dragStart.x;
-      const dy = e.clientY - dragStart.y;
-      if (Math.hypot(dx, dy) > 8) {
-        movedDuringGesture = true;
+
+      if (twoFingerState.mode === 'undecided') {
+        if (dDist > 18) {
+          twoFingerState.mode = 'zoom_pan';
+        } else if (dMid > 12) {
+          twoFingerState.mode = 'scroll';
+        }
       }
-      if (scale > 1.01) {
-        tx = dragStart.tx + dx;
-        ty = dragStart.ty + dy;
-        clampTransform();
+
+      if (twoFingerState.mode === 'zoom_pan') {
+        applyPinchZoomAndPan(p1, p2);
+      } else if (twoFingerState.mode === 'scroll') {
+        const dx = mid.x - twoFingerState.lastMid.x;
+        const dy = mid.y - twoFingerState.lastMid.y;
+        twoFingerState.scrollAccumX += dx * 2.5;
+        twoFingerState.scrollAccumY += dy * 3.0;
+        const stepX = Math.trunc(twoFingerState.scrollAccumX);
+        const stepY = Math.trunc(twoFingerState.scrollAccumY);
+        if (Math.abs(stepX) >= 24 || Math.abs(stepY) >= 24) {
+          twoFingerState.scrollAccumX -= stepX;
+          twoFingerState.scrollAccumY -= stepY;
+          if (inputMode === 'touch') {
+            const pt = clientToNormalized(mid.x, mid.y);
+            if (pt) {
+              sendInput({ kind: 'mouse_wheel', dx: -stepX, dy: stepY, x: pt.x, y: pt.y });
+            }
+          } else {
+            sendInput({ kind: 'mouse_wheel', dx: -stepX, dy: stepY });
+          }
+        }
+      }
+      twoFingerState.lastMid = mid;
+      return;
+    }
+
+    // 1-finger control gesture
+    if (activePointers.size === 1 && touchSession && touchSession.pointerId === e.pointerId) {
+      if (touchSession.mode === 'touch') {
+        const pt = clientToNormalized(e.clientX, e.clientY);
+        if (!pt) return;
+        touchSession.lastPt = pt;
+        if (touchSession.phase === 'pending') {
+          const dist = Math.hypot(e.clientX - touchSession.startX, e.clientY - touchSession.startY);
+          if (dist > DRAG_THRESHOLD_PX) {
+            clearLongPressTimer();
+            touchSession.phase = 'dragging';
+            sendInput({
+              kind: 'mouse_down',
+              button: 'left',
+              x: touchSession.startPt.x,
+              y: touchSession.startPt.y,
+            });
+            pendingMovePt = pt;
+            scheduleMoveFlush();
+          }
+        } else if (touchSession.phase === 'dragging') {
+          pendingMovePt = pt;
+          scheduleMoveFlush();
+        }
+      } else if (touchSession.mode === 'trackpad') {
+        const dx = e.clientX - touchSession.lastX;
+        const dy = e.clientY - touchSession.lastY;
+        touchSession.lastX = e.clientX;
+        touchSession.lastY = e.clientY;
+        if (touchSession.phase === 'pending') {
+          const dist = Math.hypot(e.clientX - touchSession.startX, e.clientY - touchSession.startY);
+          if (dist > 6) {
+            clearLongPressTimer();
+            touchSession.phase = 'moving';
+          }
+        }
+        if (touchSession.phase === 'moving') {
+          const gain = 1.65;
+          pendingRelDx += dx * gain;
+          pendingRelDy += dy * gain;
+          scheduleMoveFlush();
+        }
       }
     }
   });
@@ -808,50 +1492,127 @@
       lastPinchDist = 0;
       lastPinchMid = null;
     }
-    if (activePointers.size === 1) {
-      const [rem] = Array.from(activePointers.values());
-      dragStart = { x: rem.x, y: rem.y, tx, ty };
+
+    if (!isControlGestureActive()) {
+      if (activePointers.size === 1) {
+        const [rem] = Array.from(activePointers.values());
+        dragStart = { x: rem.x, y: rem.y, tx, ty };
+        return;
+      }
+      if (activePointers.size === 0 && !movedDuringGesture) {
+        const now = Date.now();
+        if (now - lastTapTime < 280) {
+          if (singleTapTimer) {
+            clearTimeout(singleTapTimer);
+            singleTapTimer = null;
+          }
+          lastTapTime = 0;
+          if (scale > 1.05) {
+            resetZoom();
+          } else {
+            scale = 2.2;
+            clampTransform();
+          }
+        } else {
+          lastTapTime = now;
+          singleTapTimer = setTimeout(() => {
+            singleTapTimer = null;
+            toggleHud();
+          }, 260);
+        }
+      }
+      dragStart = null;
       return;
     }
-    if (activePointers.size === 0 && !movedDuringGesture) {
-      const now = Date.now();
-      if (now - lastTapTime < 280) {
-        if (singleTapTimer) {
-          clearTimeout(singleTapTimer);
-          singleTapTimer = null;
+
+    // Active control mode cleanup
+    if (twoFingerState) {
+      if (activePointers.size === 0) {
+        // Quick 2-finger tap in Trackpad mode -> right click
+        if (inputMode === 'trackpad' && !twoFingerState.moved) {
+          sendMouseClickAtomic('right', null);
         }
-        lastTapTime = 0;
-        if (scale > 1.05) {
-          resetZoom();
-        } else {
-          scale = 2.2;
-          clampTransform();
+        twoFingerState = null;
+      }
+      return;
+    }
+
+    if (touchSession && touchSession.pointerId === e.pointerId) {
+      clearLongPressTimer();
+      const session = touchSession;
+      touchSession = null;
+
+      if (session.mode === 'touch') {
+        if (session.phase === 'pending') {
+          // Immediate atomic left click at exact tapped point; rapid double tap triggers Windows double-click.
+          sendMouseClickAtomic('left', session.startPt);
+          showTouchRipple(session.startX, session.startY, false);
+        } else if (session.phase === 'dragging') {
+          flushPendingMovesNow();
+          const endPt = clientToNormalized(e.clientX, e.clientY) || session.lastPt;
+          sendInput({ kind: 'mouse_up', button: 'left', x: endPt.x, y: endPt.y });
         }
-      } else {
-        lastTapTime = now;
-        singleTapTimer = setTimeout(() => {
-          singleTapTimer = null;
-          toggleHud();
-        }, 260);
+      } else if (session.mode === 'trackpad') {
+        flushPendingMovesNow();
+        if (session.phase === 'pending') {
+          sendMouseClickAtomic('left', null);
+          showTouchRipple(session.startX, session.startY, false);
+        }
       }
     }
-    dragStart = null;
   }
 
   viewport.addEventListener('pointerup', onPointerEnd);
-  viewport.addEventListener('pointercancel', onPointerEnd);
+  viewport.addEventListener('lostpointercapture', (e) => {
+    if (activePointers.has(e.pointerId)) {
+      onPointerEnd(e);
+    }
+  });
+  viewport.addEventListener('pointercancel', () => {
+    activePointers.clear();
+    cancelTouchSession();
+    releaseAllRemoteInput();
+  });
 
   viewport.addEventListener('wheel', (e) => {
     e.preventDefault();
+    if (isControlGestureActive() && !e.ctrlKey) {
+      const dy = Math.round(-e.deltaY);
+      const dx = Math.round(e.deltaX);
+      if (inputMode === 'touch') {
+        const pt = clientToNormalized(e.clientX, e.clientY);
+        if (pt && pt.inside) {
+          sendInput({ kind: 'mouse_wheel', dx, dy, x: pt.x, y: pt.y });
+        }
+      } else {
+        sendInput({ kind: 'mouse_wheel', dx, dy });
+      }
+      return;
+    }
     const factor = e.deltaY < 0 ? 1.15 : 1 / 1.15;
     scale = Math.min(5, Math.max(1, scale * factor));
     clampTransform();
   }, { passive: false });
 
-  window.addEventListener('resize', clampTransform);
+  window.addEventListener('resize', () => {
+    clampTransform();
+    updateKeyboardBarOffset();
+  });
+
+  window.addEventListener('blur', () => {
+    activePointers.clear();
+    cancelTouchSession();
+    releaseAllRemoteInput();
+  });
 
   document.addEventListener('visibilitychange', () => {
-    if (document.visibilityState === 'visible' && !viewerScreen.classList.contains('hidden')) {
+    if (document.visibilityState !== 'visible') {
+      activePointers.clear();
+      cancelTouchSession();
+      releaseAllRemoteInput();
+      return;
+    }
+    if (!viewerScreen.classList.contains('hidden')) {
       requestWakeLock();
       if (!ws && shouldReconnect) {
         if (reconnectTimer) {

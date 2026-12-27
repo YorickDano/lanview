@@ -98,6 +98,24 @@ pub fn write_binary_frame(header: &BinaryFrameHeader, payload: &[u8], out: &mut 
     out.extend_from_slice(payload);
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
+pub struct MonitorRect {
+    pub left: i32,
+    pub top: i32,
+    pub right: i32,
+    pub bottom: i32,
+}
+
+impl MonitorRect {
+    pub fn width(&self) -> i32 {
+        (self.right - self.left).max(0)
+    }
+
+    pub fn height(&self) -> i32 {
+        (self.bottom - self.top).max(0)
+    }
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq, Eq)]
 pub struct MonitorInfo {
     pub id: usize,
@@ -105,12 +123,15 @@ pub struct MonitorInfo {
     pub width: u32,
     pub height: u32,
     pub is_primary: bool,
+    #[serde(default, skip_serializing_if = "Option::is_none")]
+    pub rect: Option<MonitorRect>,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
 #[serde(rename_all = "snake_case")]
 pub enum StreamMode {
     ViewOnly,
+    Control,
 }
 
 #[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq)]
@@ -136,6 +157,7 @@ pub enum ErrorCode {
     InvalidConfig,
     Kicked,
     WebrtcFailed,
+    InputBlocked,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -169,6 +191,142 @@ pub enum ServerMessage {
     },
 }
 
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum MouseButton {
+    Left,
+    Right,
+    Middle,
+}
+
+#[derive(Debug, Clone, Copy, Serialize, Deserialize, PartialEq, Eq, Hash)]
+#[serde(rename_all = "snake_case")]
+pub enum RemoteKey {
+    Enter,
+    Backspace,
+    Tab,
+    Escape,
+    Delete,
+    Space,
+    ArrowUp,
+    ArrowDown,
+    ArrowLeft,
+    ArrowRight,
+    Home,
+    End,
+    PageUp,
+    PageDown,
+    Control,
+    Alt,
+    Shift,
+    Meta,
+    F1,
+    F2,
+    F3,
+    F4,
+    F5,
+    F6,
+    F7,
+    F8,
+    F9,
+    F10,
+    F11,
+    F12,
+    KeyA,
+    KeyB,
+    KeyC,
+    KeyD,
+    KeyE,
+    KeyF,
+    KeyG,
+    KeyH,
+    KeyI,
+    KeyJ,
+    KeyK,
+    KeyL,
+    KeyM,
+    KeyN,
+    KeyO,
+    KeyP,
+    KeyQ,
+    KeyR,
+    KeyS,
+    KeyT,
+    KeyU,
+    KeyV,
+    KeyW,
+    KeyX,
+    KeyY,
+    KeyZ,
+    Digit0,
+    Digit1,
+    Digit2,
+    Digit3,
+    Digit4,
+    Digit5,
+    Digit6,
+    Digit7,
+    Digit8,
+    Digit9,
+}
+
+#[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
+#[serde(tag = "kind", rename_all = "snake_case")]
+pub enum InputEvent {
+    MouseMove {
+        x: f32,
+        y: f32,
+    },
+    MouseMoveRel {
+        dx: i32,
+        dy: i32,
+    },
+    MouseDown {
+        button: MouseButton,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+    },
+    MouseUp {
+        button: MouseButton,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+    },
+    MouseClick {
+        button: MouseButton,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+        #[serde(default)]
+        modifiers: Vec<RemoteKey>,
+    },
+    MouseWheel {
+        dx: i32,
+        dy: i32,
+        #[serde(default)]
+        x: Option<f32>,
+        #[serde(default)]
+        y: Option<f32>,
+    },
+    KeyDown {
+        code: RemoteKey,
+    },
+    KeyUp {
+        code: RemoteKey,
+    },
+    KeyCombo {
+        keys: Vec<RemoteKey>,
+    },
+    Text {
+        value: String,
+    },
+    ReleaseAll,
+}
+
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
 #[serde(tag = "type", rename_all = "snake_case")]
 pub enum ClientMessage {
@@ -197,13 +355,16 @@ pub enum ClientMessage {
         client_ts: u64,
     },
     InputEvent {
-        #[serde(default)]
-        payload: serde_json::Value,
+        payload: InputEvent,
     },
 }
 
-/// Evaluates whether a client message is rejected by MVP read-only mode.
-pub fn reject_if_read_only(msg: &ClientMessage) -> Option<ServerMessage> {
+/// Evaluates whether a client message is rejected by the current stream mode.
+#[cfg_attr(not(test), allow(dead_code))]
+pub fn reject_if_read_only(msg: &ClientMessage, mode: StreamMode) -> Option<ServerMessage> {
+    if mode == StreamMode::Control {
+        return None;
+    }
     match msg {
         ClientMessage::InputEvent { .. } => Some(ServerMessage::Error {
             code: ErrorCode::ReadOnlyMode,
@@ -250,7 +411,7 @@ mod tests {
         let ack: ClientMessage =
             serde_json::from_str(r#"{"type":"ack","frame_id":4210}"#).expect("ack");
         assert_eq!(ack, ClientMessage::Ack { frame_id: 4210 });
-        assert!(reject_if_read_only(&ack).is_none());
+        assert!(reject_if_read_only(&ack, StreamMode::ViewOnly).is_none());
 
         let offer: ClientMessage =
             serde_json::from_str(r#"{"type":"webrtc_offer","sdp":"v=0\r\n"}"#).expect("offer");
@@ -271,10 +432,12 @@ mod tests {
             }
         );
 
-        let input: ClientMessage =
-            serde_json::from_str(r#"{"type":"input_event","payload":{"kind":"click","x":0.5}}"#)
-                .expect("input_event");
-        let err = reject_if_read_only(&input).expect("must reject input_event");
+        let input: ClientMessage = serde_json::from_str(
+            r#"{"type":"input_event","payload":{"kind":"mouse_down","button":"left","x":0.5,"y":0.25}}"#,
+        )
+        .expect("input_event");
+        let err =
+            reject_if_read_only(&input, StreamMode::ViewOnly).expect("must reject in view_only");
         assert!(matches!(
             err,
             ServerMessage::Error {
@@ -282,6 +445,49 @@ mod tests {
                 ..
             }
         ));
+        assert!(reject_if_read_only(&input, StreamMode::Control).is_none());
+
+        let text: ClientMessage = serde_json::from_str(
+            r#"{"type":"input_event","payload":{"kind":"text","value":"Привет"}}"#,
+        )
+        .expect("unicode text input");
+        assert_eq!(
+            text,
+            ClientMessage::InputEvent {
+                payload: InputEvent::Text {
+                    value: "Привет".into()
+                }
+            }
+        );
+
+        let combo: ClientMessage = serde_json::from_str(
+            r#"{"type":"input_event","payload":{"kind":"key_combo","keys":["control","shift","escape"]}}"#,
+        )
+        .expect("atomic key_combo");
+        assert_eq!(
+            combo,
+            ClientMessage::InputEvent {
+                payload: InputEvent::KeyCombo {
+                    keys: vec![RemoteKey::Control, RemoteKey::Shift, RemoteKey::Escape]
+                }
+            }
+        );
+
+        let click: ClientMessage = serde_json::from_str(
+            r#"{"type":"input_event","payload":{"kind":"mouse_click","button":"left","x":0.5,"y":0.5,"modifiers":["control"]}}"#,
+        )
+        .expect("atomic mouse_click");
+        assert_eq!(
+            click,
+            ClientMessage::InputEvent {
+                payload: InputEvent::MouseClick {
+                    button: MouseButton::Left,
+                    x: Some(0.5),
+                    y: Some(0.5),
+                    modifiers: vec![RemoteKey::Control],
+                }
+            }
+        );
     }
 
     #[test]
@@ -299,6 +505,7 @@ mod tests {
                 width: 2560,
                 height: 1440,
                 is_primary: true,
+                rect: None,
             }],
         };
         let json: serde_json::Value = serde_json::to_value(&meta).expect("serialize");

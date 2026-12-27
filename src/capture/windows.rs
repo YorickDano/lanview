@@ -1,12 +1,19 @@
+use std::collections::HashMap;
+use std::mem::size_of;
 use std::sync::Arc;
 use std::sync::atomic::{AtomicBool, Ordering};
 use std::time::Duration;
 
 use anyhow::{Context, Result, anyhow};
 use tracing::warn;
+use windows::Win32::Foundation::{LPARAM, RECT};
+use windows::Win32::Graphics::Gdi::{
+    EnumDisplayMonitors, GetMonitorInfoW, HDC, HMONITOR, MONITORINFO, MONITORINFOEXW,
+};
+use windows::core::BOOL;
 use windows_capture::capture::{CaptureControl, Context as CaptureContext, GraphicsCaptureApiHandler};
 use windows_capture::frame::Frame;
-use windows_capture::graphics_capture_api::InternalCaptureControl;
+use windows_capture::graphics_capture_api::{GraphicsCaptureApi, InternalCaptureControl};
 use windows_capture::monitor::Monitor;
 use windows_capture::settings::{
     ColorFormat, CursorCaptureSettings, DirtyRegionSettings, DrawBorderSettings,
@@ -17,7 +24,7 @@ use windows_capture::window::Window;
 use crate::capture::{
     CaptureHandle, CaptureSessionConfig, CaptureTarget, RawFrameRef, ScreenCapturer, now_unix_ms,
 };
-use crate::protocol::MonitorInfo;
+use crate::protocol::{MonitorInfo, MonitorRect};
 
 pub struct WindowsCapturer;
 
@@ -142,19 +149,70 @@ fn find_window_by_substring(needle: &str) -> Result<Window> {
     Err(anyhow!("no visible window found with title containing \"{needle}\""))
 }
 
+fn query_monitor_rects() -> HashMap<String, MonitorRect> {
+    unsafe extern "system" fn enum_proc(
+        hmon: HMONITOR,
+        _hdc: HDC,
+        _rect: *mut RECT,
+        data: LPARAM,
+    ) -> BOOL {
+        let map = unsafe { &mut *(data.0 as *mut HashMap<String, MonitorRect>) };
+        let mut info = MONITORINFOEXW::default();
+        info.monitorInfo.cbSize = size_of::<MONITORINFOEXW>() as u32;
+        let ok = unsafe {
+            GetMonitorInfoW(hmon, (&mut info as *mut MONITORINFOEXW).cast::<MONITORINFO>())
+                .as_bool()
+        };
+        if ok {
+            let end = info
+                .szDevice
+                .iter()
+                .position(|&c| c == 0)
+                .unwrap_or(info.szDevice.len());
+            let name = String::from_utf16_lossy(&info.szDevice[..end]);
+            let r = info.monitorInfo.rcMonitor;
+            map.insert(
+                name,
+                MonitorRect {
+                    left: r.left,
+                    top: r.top,
+                    right: r.right,
+                    bottom: r.bottom,
+                },
+            );
+        }
+        BOOL(1)
+    }
+
+    let mut rects: HashMap<String, MonitorRect> = HashMap::new();
+    let ptr = (&mut rects as *mut HashMap<String, MonitorRect>) as isize;
+    unsafe {
+        let _ = EnumDisplayMonitors(None, None, Some(enum_proc), LPARAM(ptr));
+    }
+    rects
+}
+
 impl ScreenCapturer for WindowsCapturer {
     fn enumerate_monitors(&self) -> Result<Vec<MonitorInfo>> {
         let primary_device = Monitor::primary()
             .ok()
             .and_then(|m| m.device_name().ok());
+        let rect_by_device = query_monitor_rects();
 
         let monitors = Monitor::enumerate().context("failed to enumerate monitors")?;
         let mut out = Vec::with_capacity(monitors.len());
 
         for (id, m) in monitors.into_iter().enumerate() {
-            let width = m.width().unwrap_or(0);
-            let height = m.height().unwrap_or(0);
             let dev_name = m.device_name().unwrap_or_default();
+            let rect = rect_by_device.get(&dev_name).copied();
+            let width = rect
+                .map(|r| r.width() as u32)
+                .filter(|&w| w > 0)
+                .unwrap_or_else(|| m.width().unwrap_or(0));
+            let height = rect
+                .map(|r| r.height() as u32)
+                .filter(|&h| h > 0)
+                .unwrap_or_else(|| m.height().unwrap_or(0));
             let is_primary = primary_device
                 .as_deref()
                 .map(|p| !p.is_empty() && p == dev_name)
@@ -184,6 +242,7 @@ impl ScreenCapturer for WindowsCapturer {
                 width,
                 height,
                 is_primary,
+                rect,
             });
         }
 
@@ -203,8 +262,12 @@ impl ScreenCapturer for WindowsCapturer {
             CursorCaptureSettings::WithoutCursor
         };
 
-        // Keep native yellow WGC capture border visible for host privacy transparency.
-        let border = DrawBorderSettings::WithBorder;
+        // Disable the yellow WGC capture border when supported by Windows (Win11+).
+        let border = if GraphicsCaptureApi::is_border_settings_supported().unwrap_or(false) {
+            DrawBorderSettings::WithoutBorder
+        } else {
+            DrawBorderSettings::Default
+        };
         let secondary = SecondaryWindowSettings::Default;
         let min_interval = match config.min_update_interval_ms {
             Some(ms) if ms > 0 => MinimumUpdateIntervalSettings::Custom(Duration::from_millis(ms)),

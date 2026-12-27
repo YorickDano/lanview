@@ -1,6 +1,7 @@
 mod capture;
 mod cli;
 mod encode;
+mod input;
 mod network;
 mod protocol;
 mod security;
@@ -35,6 +36,8 @@ use crate::server::{AppState, build_router};
 
 #[tokio::main]
 async fn main() -> Result<()> {
+    input::init_dpi_awareness();
+
     tracing_subscriber::fmt()
         .with_env_filter(
             tracing_subscriber::EnvFilter::try_from_default_env()
@@ -101,6 +104,14 @@ async fn run_server(cli: Cli) -> Result<()> {
         }
     }
 
+    let window_mode = matches!(initial_target, CaptureTarget::Window(_));
+    if cli.control && window_mode {
+        println!("[!] Remote control is disabled in --window mode (requires full monitor capture).");
+    }
+    if cli.control && cli.no_cursor && !window_mode {
+        println!("[!] Warning: --no-cursor is set with --control; cursor will not be visible on phone.");
+    }
+
     let auth = Arc::new(AuthManager::new());
     let hub = Hub::new(
         usize::from(cli.max_clients),
@@ -109,6 +120,7 @@ async fn run_server(cli: Cli) -> Result<()> {
         monitors,
         webrtc_enabled,
         candidate_ips,
+        cli.control,
     );
 
     let secrets = auth.current_secrets();
@@ -120,6 +132,8 @@ async fn run_server(cli: Cli) -> Result<()> {
         cli.max_clients,
         &target_desc,
         &transport_desc,
+        hub.is_control_enabled(),
+        window_mode,
     );
 
     let capture_thread = spawn_capture_supervisor(capturer, Arc::clone(&hub), !cli.no_cursor);
@@ -132,6 +146,7 @@ async fn run_server(cli: Cli) -> Result<()> {
         cli.max_clients,
         target_desc,
         transport_desc,
+        window_mode,
     );
 
     let hub_ctrlc = Arc::clone(&hub);
@@ -221,6 +236,7 @@ fn spawn_host_hotkeys(
     max_clients: u16,
     target_desc: String,
     transport_desc: String,
+    window_mode: bool,
 ) -> Option<std::thread::JoinHandle<()>> {
     if !std::io::stdin().is_terminal() {
         return None;
@@ -259,6 +275,21 @@ fn spawn_host_hotkeys(
                 }
 
                 match key.code {
+                    KeyCode::Char('c') | KeyCode::Char('C') => {
+                        let _ = terminal::disable_raw_mode();
+                        match hub.toggle_control() {
+                            Some(true) => {
+                                println!("[!] Remote control ENABLED (press 'c' to disable)");
+                            }
+                            Some(false) => {
+                                println!("[!] Remote control DISABLED (view-only)");
+                            }
+                            None => {
+                                println!("[!] Remote control unavailable in --window mode");
+                            }
+                        }
+                        let _ = terminal::enable_raw_mode();
+                    }
                     KeyCode::Char('p') | KeyCode::Char('P') => {
                         let paused = hub.toggle_pause();
                         let _ = terminal::disable_raw_mode();
@@ -282,6 +313,8 @@ fn spawn_host_hotkeys(
                             max_clients,
                             &target_desc,
                             &transport_desc,
+                            hub.is_control_enabled(),
+                            window_mode,
                         );
                         let _ = terminal::enable_raw_mode();
                     }

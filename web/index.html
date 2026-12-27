@@ -37,10 +37,52 @@
       <canvas id="screen" class="hidden"></canvas>
     </div>
 
+    <div id="touch-feedback" class="touch-feedback" aria-hidden="true"></div>
+
     <div id="status-overlay" class="status-overlay hidden" role="status">
       <div class="status-pill">
         <span id="status-spinner" class="spinner"></span>
         <span id="status-text">Connecting...</span>
+      </div>
+    </div>
+
+    <div id="toast" class="toast hidden" role="status" aria-live="polite"></div>
+
+    <div id="control-dock" class="control-dock hidden" role="toolbar" aria-label="Remote control tools">
+      <button id="btn-input-mode" class="dock-btn active" type="button" title="Switch touch mode">Touch</button>
+      <button id="btn-keyboard" class="dock-btn" type="button" title="Toggle keyboard">Keys</button>
+      <button id="btn-dock-hud" class="dock-btn" type="button" title="Show or hide HUD">HUD</button>
+    </div>
+
+    <div id="keyboard-bar" class="keyboard-bar hidden" role="toolbar" aria-label="Special keys">
+      <input
+        id="kbd-input"
+        class="kbd-hidden-input"
+        type="text"
+        inputmode="text"
+        autocomplete="off"
+        autocorrect="off"
+        autocapitalize="off"
+        spellcheck="false"
+        aria-label="Type text to send to PC"
+      />
+      <div class="kbd-keys">
+        <button class="kbd-btn" data-key="escape" type="button">Esc</button>
+        <button class="kbd-btn" data-key="tab" type="button">Tab</button>
+        <button class="kbd-btn kbd-mod" data-mod="control" type="button">Ctrl</button>
+        <button class="kbd-btn kbd-mod" data-mod="alt" type="button">Alt</button>
+        <button class="kbd-btn kbd-mod" data-mod="shift" type="button">Shift</button>
+        <button class="kbd-btn kbd-mod" data-mod="meta" type="button">Win</button>
+        <button class="kbd-btn" data-key="meta" type="button">Start</button>
+        <button class="kbd-btn" data-combo="alt+tab" type="button">Alt+Tab</button>
+        <button class="kbd-btn" data-combo="control+key_c" type="button">Copy</button>
+        <button class="kbd-btn" data-combo="control+key_v" type="button">Paste</button>
+        <button class="kbd-btn" data-key="arrow_left" type="button">&#8592;</button>
+        <button class="kbd-btn" data-key="arrow_up" type="button">&#8593;</button>
+        <button class="kbd-btn" data-key="arrow_down" type="button">&#8595;</button>
+        <button class="kbd-btn" data-key="arrow_right" type="button">&#8594;</button>
+        <button class="kbd-btn" data-key="delete" type="button">Del</button>
+        <button id="btn-kbd-close" class="kbd-btn kbd-close" type="button">Done</button>
       </div>
     </div>
 
@@ -51,6 +93,7 @@
           <span id="stats-text">Connecting...</span>
         </div>
         <div class="hud-top-actions">
+          <button id="btn-fullscreen" class="hud-btn hidden" type="button" title="Toggle fullscreen">Full</button>
           <button id="btn-transport" class="hud-btn hidden" type="button" title="Switch video transport">H.264</button>
           <button id="btn-reset-zoom" class="hud-btn hidden" type="button">1x</button>
           <button id="btn-hide-hud" class="hud-btn" type="button" aria-label="Hide controls">Hide</button>

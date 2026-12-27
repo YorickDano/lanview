@@ -128,20 +128,28 @@ pub fn print_startup_banner(
     max_clients: u16,
     target_desc: &str,
     transport_desc: &str,
+    control_enabled: bool,
+    window_mode: bool,
 ) {
     let base_url = format!("http://{}:{port}", discovery.primary);
     let qr_url = format!("{base_url}/?t={qr_token}");
     let qr = render_terminal_qr(&qr_url);
+    let mode_label = if control_enabled && !window_mode {
+        "CONTROL"
+    } else {
+        "View-Only"
+    };
 
     println!();
     println!("============================================================");
-    println!("  lanview — LAN Screen Streaming Server (View-Only)");
+    println!("  lanview — LAN Screen Streaming Server ({mode_label})");
     println!("============================================================");
     println!("{qr}");
     println!("  URL:         {base_url}");
     println!("  Manual PIN:  {pin}");
     println!("  Target:      {target_desc}");
     println!("  Transport:   {transport_desc}");
+    println!("  Control:     {mode_label}");
     println!("  Max viewers: {max_clients}");
 
     let alts: Vec<String> = discovery
@@ -158,7 +166,11 @@ pub fn print_startup_banner(
     println!("------------------------------------------------------------");
     println!("  Hint: If phone cannot connect, allow lanview.exe on Private");
     println!("        networks in Windows Firewall (or pass --ip <LAN_IP>).");
-    println!("  Keys: [p] Pause/Resume   [k] Kick & Rotate   [q] Quit");
+    if window_mode {
+        println!("  Keys: [p] Pause/Resume   [k] Kick & Rotate   [q] Quit");
+    } else {
+        println!("  Keys: [c] Toggle Control  [p] Pause/Resume  [k] Kick & Rotate  [q] Quit");
+    }
     println!("============================================================");
     println!();
 }

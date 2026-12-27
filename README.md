@@ -24,10 +24,14 @@ Scan the terminal QR code from your phone on the same Wi-Fi network, or open the
 - `--monitor <INDEX>` — Initial monitor index (0-based)
 - `--window <TITLE>` — Capture a single window matching title substring
 - `--no-cursor` — Hide the mouse cursor in the capture
+- `--control` — Enable remote mouse and keyboard control from mobile browsers (disabled by default; full monitor capture only)
 - `--bench` — Capture 100 frames locally, save a sample JPEG, and print pipeline timings
 
 ### Host Terminal Hotkeys
 
+- `c` — Toggle remote control ON / OFF live (broadcasts mode change and releases held keys)
 - `p` — Pause / resume stream
 - `k` — Kick all viewers and rotate PIN + QR token
 - `q` / `Ctrl+C` — Graceful shutdown
+
+> **Note (Windows UAC / UIPI):** Standard-privilege `SendInput` cannot control elevated (Administrator) windows or UAC prompts. Run `lanview` as Administrator if you need to interact with elevated apps.

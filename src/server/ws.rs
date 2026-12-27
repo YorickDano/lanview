@@ -6,16 +6,15 @@ use axum::extract::ws::{CloseFrame, Message, WebSocket};
 use futures_util::{SinkExt, StreamExt};
 use tracing::{debug, warn};
 
-use crate::protocol::{
-    ClientMessage, ErrorCode, ServerMessage, TransportMode, reject_if_read_only,
-};
-use crate::server::hub::{Hub, ViewerGuard};
+use crate::protocol::{ClientMessage, ErrorCode, ServerMessage, TransportMode};
+use crate::server::hub::{Hub, InputDispatchResult, ViewerGuard};
 use crate::server::webrtc::{WebRtcSession, start_webrtc_session};
 
 const MAX_IN_FLIGHT: usize = 3;
 const HEARTBEAT_INTERVAL: Duration = Duration::from_secs(5);
 const IDLE_DISCONNECT_TIMEOUT: Duration = Duration::from_secs(15);
 const IN_FLIGHT_STALE_TIMEOUT: Duration = Duration::from_secs(3);
+const READONLY_ERR_COOLDOWN: Duration = Duration::from_secs(2);
 
 /// RTT-driven adaptive quality and FPS controller (used in JPEG fallback mode).
 /// Steps down when smoothed RTT > 250ms for >= 2s; steps back up when < 100ms for >= 5s.
@@ -127,6 +126,7 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
     let mut in_flight: VecDeque<(u32, Instant)> = VecDeque::with_capacity(MAX_IN_FLIGHT + 1);
     let mut last_sent_frame_id: u32 = 0;
     let mut last_client_activity = Instant::now();
+    let mut last_readonly_err: Option<Instant> = None;
     let mut heartbeat = tokio::time::interval(HEARTBEAT_INTERVAL);
     heartbeat.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
 
@@ -193,12 +193,6 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
                         last_client_activity = Instant::now();
                         match serde_json::from_str::<ClientMessage>(&text) {
                             Ok(msg) => {
-                                if let Some(err_msg) = reject_if_read_only(&msg) {
-                                    if send_json(&mut ws_tx, &err_msg).await.is_err() {
-                                        break;
-                                    }
-                                    continue;
-                                }
                                 match msg {
                                     ClientMessage::Ack { frame_id } => {
                                         let ack_now = Instant::now();
@@ -313,7 +307,26 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
                                             }
                                         }
                                     }
-                                    ClientMessage::InputEvent { .. } => unreachable!("handled above"),
+                                    ClientMessage::InputEvent { payload } => {
+                                        if hub.dispatch_input(guard.id(), payload)
+                                            == InputDispatchResult::ReadOnly
+                                        {
+                                            let now = Instant::now();
+                                            let should_notify = last_readonly_err
+                                                .map(|t| now.duration_since(t) >= READONLY_ERR_COOLDOWN)
+                                                .unwrap_or(true);
+                                            if should_notify {
+                                                last_readonly_err = Some(now);
+                                                let err = ServerMessage::Error {
+                                                    code: ErrorCode::ReadOnlyMode,
+                                                    message: "Remote input is disabled in view-only mode".to_string(),
+                                                };
+                                                if send_json(&mut ws_tx, &err).await.is_err() {
+                                                    break;
+                                                }
+                                            }
+                                        }
+                                    }
                                 }
                             }
                             Err(err) => {

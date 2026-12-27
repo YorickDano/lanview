@@ -68,6 +68,10 @@ pub struct Cli {
     #[arg(long)]
     pub no_cursor: bool,
 
+    /// Enable remote mouse and keyboard control from connected mobile browsers (disabled by default)
+    #[arg(long)]
+    pub control: bool,
+
     /// Allow HTTP/WS requests from non-RFC1918 source IP addresses
     #[arg(long)]
     pub allow_non_private: bool,

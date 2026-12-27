@@ -8,8 +8,10 @@ use tracing::info;
 
 use crate::capture::CaptureTarget;
 use crate::encode::{EncodedFrame, H264Frame, PipelineConfig};
+use crate::input::{InputDispatcher, InputInjector, default_injector};
 use crate::protocol::{
-    HostState, MonitorInfo, PROTOCOL_VERSION, ServerMessage, StreamMode, TransportMode,
+    ErrorCode, HostState, InputEvent, MonitorInfo, MonitorRect, PROTOCOL_VERSION, ServerMessage,
+    StreamMode, TransportMode,
 };
 
 const TRANSPORT_JPEG: u8 = 0;
@@ -48,6 +50,15 @@ pub struct StreamSnapshot {
     pub host_message: Option<String>,
     pub server_fps: f32,
     pub window_mode: bool,
+    pub control_enabled: bool,
+    pub controller_viewer_id: Option<u64>,
+}
+
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum InputDispatchResult {
+    Dispatched,
+    ReadOnly,
+    Ignored,
 }
 
 pub struct Hub {
@@ -57,12 +68,14 @@ pub struct Hub {
     desired: Mutex<CaptureDesiredState>,
     wake_cvar: Condvar,
     snapshot: Mutex<StreamSnapshot>,
+    input: InputDispatcher,
     frame_tx: watch::Sender<Option<Arc<EncodedFrame>>>,
     h264_tx: broadcast::Sender<Arc<H264Frame>>,
     control_tx: broadcast::Sender<ServerMessage>,
     kick_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
     kick_seq: AtomicU64,
+    next_viewer_id: AtomicU64,
 }
 
 impl Hub {
@@ -73,8 +86,33 @@ impl Hub {
         initial_monitors: Vec<MonitorInfo>,
         webrtc_enabled: bool,
         candidate_ips: Vec<Ipv4Addr>,
+        control_enabled: bool,
+    ) -> Arc<Self> {
+        Self::with_injector(
+            max_clients,
+            initial_config,
+            initial_target,
+            initial_monitors,
+            webrtc_enabled,
+            candidate_ips,
+            control_enabled,
+            default_injector(),
+        )
+    }
+
+    #[allow(clippy::too_many_arguments)]
+    pub fn with_injector(
+        max_clients: usize,
+        initial_config: PipelineConfig,
+        initial_target: CaptureTarget,
+        initial_monitors: Vec<MonitorInfo>,
+        webrtc_enabled: bool,
+        candidate_ips: Vec<Ipv4Addr>,
+        control_enabled: bool,
+        injector: Box<dyn InputInjector>,
     ) -> Arc<Self> {
         let window_mode = matches!(initial_target, CaptureTarget::Window(_));
+        let effective_control = control_enabled && !window_mode;
         let active_monitor_id = match initial_target {
             CaptureTarget::Monitor(id) => id,
             CaptureTarget::Window(_) => 0,
@@ -96,6 +134,23 @@ impl Hub {
         let (control_tx, _) = broadcast::channel(64);
         let (kick_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
+
+        let blocked_control_tx = control_tx.clone();
+        let last_blocked_notice = Mutex::new(Option::<Instant>::None);
+        let on_uipi_blocked: Arc<dyn Fn() + Send + Sync> = Arc::new(move || {
+            let now = Instant::now();
+            let mut last = last_blocked_notice.lock().unwrap();
+            let should_send = last
+                .map(|t| now.duration_since(t) >= std::time::Duration::from_secs(3))
+                .unwrap_or(true);
+            if should_send {
+                *last = Some(now);
+                let _ = blocked_control_tx.send(ServerMessage::Error {
+                    code: ErrorCode::InputBlocked,
+                    message: "Input blocked by Windows (elevated window in focus). Run lanview as Administrator to control it.".to_string(),
+                });
+            }
+        });
 
         Arc::new(Self {
             max_clients: max_clients.max(1),
@@ -122,13 +177,17 @@ impl Hub {
                 host_message: None,
                 server_fps: 0.0,
                 window_mode,
+                control_enabled: effective_control,
+                controller_viewer_id: None,
             }),
+            input: InputDispatcher::spawn(injector, Some(on_uipi_blocked)),
             frame_tx,
             h264_tx,
             control_tx,
             kick_tx,
             shutdown_tx,
             kick_seq: AtomicU64::new(0),
+            next_viewer_id: AtomicU64::new(0),
         })
     }
 
@@ -170,16 +229,25 @@ impl Hub {
         drop(st);
         self.wake_cvar.notify_all();
 
+        let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::SeqCst) + 1;
+        {
+            let mut snap = self.snapshot.lock().unwrap();
+            if snap.controller_viewer_id.is_none() {
+                snap.controller_viewer_id = Some(viewer_id);
+            }
+        }
+
         let short_ua = shorten_ua(&user_agent);
         println!(
             "[+] Connected: {peer_ip} ({active}/{} active) [{short_ua}]",
             self.max_clients
         );
-        info!(%peer_ip, active, max = self.max_clients, "viewer connected");
+        info!(%peer_ip, viewer_id, active, max = self.max_clients, "viewer connected");
 
         let mode_atom = Arc::new(AtomicU8::new(encode_transport(initial_mode)));
         Ok(ViewerGuard {
             hub: Arc::clone(self),
+            viewer_id,
             peer_ip,
             mode: mode_atom,
         })
@@ -204,7 +272,20 @@ impl Hub {
         self.wake_cvar.notify_all();
     }
 
-    fn release_viewer(&self, peer_ip: IpAddr, mode_atom: &AtomicU8) {
+    fn release_viewer(&self, viewer_id: u64, peer_ip: IpAddr, mode_atom: &AtomicU8) {
+        let release_rect = {
+            let mut snap = self.snapshot.lock().unwrap();
+            if snap.controller_viewer_id == Some(viewer_id) {
+                snap.controller_viewer_id = None;
+                Some(active_monitor_rect(&snap))
+            } else {
+                None
+            }
+        };
+        if let Some(rect) = release_rect {
+            self.input.release_all(rect);
+        }
+
         let mut st = self.desired.lock().unwrap();
         let cur = mode_atom.load(Ordering::SeqCst);
         if cur == TRANSPORT_WEBRTC {
@@ -220,7 +301,64 @@ impl Hub {
             "[-] Disconnected: {peer_ip} ({active}/{} active)",
             self.max_clients
         );
-        info!(%peer_ip, active, max = self.max_clients, "viewer disconnected");
+        info!(%peer_ip, viewer_id, active, max = self.max_clients, "viewer disconnected");
+    }
+
+    pub fn dispatch_input(&self, viewer_id: u64, event: InputEvent) -> InputDispatchResult {
+        let target_rect = {
+            let mut snap = self.snapshot.lock().unwrap();
+            if !snap.control_enabled || snap.window_mode {
+                return InputDispatchResult::ReadOnly;
+            }
+            if snap.host_state != HostState::Active {
+                return InputDispatchResult::Ignored;
+            }
+            if snap.controller_viewer_id.is_none() {
+                snap.controller_viewer_id = Some(viewer_id);
+            }
+            if snap.controller_viewer_id != Some(viewer_id) {
+                return InputDispatchResult::Ignored;
+            }
+            active_monitor_rect(&snap)
+        };
+        self.input.dispatch(event, target_rect);
+        InputDispatchResult::Dispatched
+    }
+
+    pub fn is_control_enabled(&self) -> bool {
+        let snap = self.snapshot.lock().unwrap();
+        snap.control_enabled && !snap.window_mode
+    }
+
+    /// Toggles remote input control (`c` hotkey). Returns `None` in `--window` mode.
+    pub fn toggle_control(&self) -> Option<bool> {
+        let (enabled, release_rect, meta) = {
+            let mut snap = self.snapshot.lock().unwrap();
+            if snap.window_mode {
+                return None;
+            }
+            snap.control_enabled = !snap.control_enabled;
+            let release_rect = if !snap.control_enabled {
+                Some(active_monitor_rect(&snap))
+            } else {
+                None
+            };
+            let meta = self.build_meta(&snap);
+            (snap.control_enabled, release_rect, meta)
+        };
+        if let Some(rect) = release_rect {
+            self.input.release_all(rect);
+        }
+        let _ = self.control_tx.send(meta);
+        Some(enabled)
+    }
+
+    fn release_all_input(&self) {
+        let rect = {
+            let snap = self.snapshot.lock().unwrap();
+            active_monitor_rect(&snap)
+        };
+        self.input.release_all(rect);
     }
 
     pub fn subscribe_frames(&self) -> watch::Receiver<Option<Arc<EncodedFrame>>> {
@@ -293,7 +431,7 @@ impl Hub {
     }
 
     pub fn set_host_status(&self, state: HostState, message: Option<String>) {
-        {
+        let release_rect = {
             let mut snap = self.snapshot.lock().unwrap();
             if snap.host_state == state && snap.host_message == message {
                 return;
@@ -302,7 +440,13 @@ impl Hub {
             snap.host_message = message.clone();
             if state != HostState::Active {
                 snap.server_fps = 0.0;
+                Some(active_monitor_rect(&snap))
+            } else {
+                None
             }
+        };
+        if let Some(rect) = release_rect {
+            self.input.release_all(rect);
         }
         let _ = self
             .control_tx
@@ -465,6 +609,7 @@ impl Hub {
             st.paused
         };
         if paused {
+            self.release_all_input();
             self.clear_cached_frame();
             self.set_host_status(
                 HostState::Paused,
@@ -479,6 +624,7 @@ impl Hub {
 
     /// Kicks all connected viewers (`k` hotkey).
     pub fn kick_all(&self) {
+        self.release_all_input();
         let next = self.kick_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.kick_tx.send(next);
         self.clear_cached_frame();
@@ -486,6 +632,7 @@ impl Hub {
 
     /// Signals graceful shutdown across all WebSockets and the capture thread (`q` / Ctrl+C).
     pub fn trigger_shutdown(&self) {
+        self.input.shutdown();
         {
             let mut st = self.desired.lock().unwrap();
             st.shutdown = true;
@@ -516,9 +663,14 @@ impl Hub {
     }
 
     fn build_meta(&self, snap: &StreamSnapshot) -> ServerMessage {
+        let mode = if snap.control_enabled && !snap.window_mode {
+            StreamMode::Control
+        } else {
+            StreamMode::ViewOnly
+        };
         ServerMessage::StreamMeta {
             protocol_version: PROTOCOL_VERSION,
-            mode: StreamMode::ViewOnly,
+            mode,
             webrtc_enabled: self.webrtc_enabled,
             active_monitor_id: snap.active_monitor_id,
             width: snap.output_width,
@@ -526,6 +678,25 @@ impl Hub {
             monitors: snap.monitors.clone(),
         }
     }
+}
+
+fn active_monitor_rect(snap: &StreamSnapshot) -> MonitorRect {
+    snap.monitors
+        .get(snap.active_monitor_id)
+        .map(|m| {
+            m.rect.unwrap_or(MonitorRect {
+                left: 0,
+                top: 0,
+                right: m.width as i32,
+                bottom: m.height as i32,
+            })
+        })
+        .unwrap_or(MonitorRect {
+            left: 0,
+            top: 0,
+            right: snap.output_width.max(1) as i32,
+            bottom: snap.output_height.max(1) as i32,
+        })
 }
 
 #[derive(Clone)]
@@ -542,11 +713,16 @@ impl ViewerHandle {
 
 pub struct ViewerGuard {
     hub: Arc<Hub>,
+    viewer_id: u64,
     peer_ip: IpAddr,
     mode: Arc<AtomicU8>,
 }
 
 impl ViewerGuard {
+    pub fn id(&self) -> u64 {
+        self.viewer_id
+    }
+
     pub fn handle(&self) -> ViewerHandle {
         ViewerHandle {
             hub: Arc::clone(&self.hub),
@@ -565,7 +741,7 @@ impl ViewerGuard {
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        self.hub.release_viewer(self.peer_ip, &self.mode);
+        self.hub.release_viewer(self.viewer_id, self.peer_ip, &self.mode);
     }
 }
 
@@ -605,11 +781,19 @@ fn shorten_ua(ua: &str) -> String {
 #[cfg(test)]
 mod tests {
     use super::*;
+    use crate::protocol::MouseButton;
     use axum::body::Bytes;
     use std::net::Ipv4Addr;
 
-    fn test_hub(max_clients: usize) -> Arc<Hub> {
-        Hub::new(
+    struct NullInjector;
+    impl InputInjector for NullInjector {
+        fn apply(&mut self, _event: &InputEvent, _target: MonitorRect) -> anyhow::Result<()> {
+            Ok(())
+        }
+    }
+
+    fn test_hub_with_control(max_clients: usize, control_enabled: bool) -> Arc<Hub> {
+        Hub::with_injector(
             max_clients,
             PipelineConfig {
                 max_width: 1920,
@@ -624,10 +808,69 @@ mod tests {
                 width: 1920,
                 height: 1080,
                 is_primary: true,
+                rect: Some(MonitorRect {
+                    left: 0,
+                    top: 0,
+                    right: 1920,
+                    bottom: 1080,
+                }),
             }],
             true,
             vec![Ipv4Addr::new(192, 168, 1, 42)],
+            control_enabled,
+            Box::new(NullInjector),
         )
+    }
+
+    fn test_hub(max_clients: usize) -> Arc<Hub> {
+        test_hub_with_control(max_clients, false)
+    }
+
+    #[test]
+    fn control_gate_enforces_exclusive_controller_and_live_toggle() {
+        let hub = test_hub_with_control(2, false);
+        let ip1 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 15));
+        let ip2 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 16));
+
+        let g1 = hub.try_acquire_viewer(ip1, "iPhone".into()).unwrap();
+        let g2 = hub.try_acquire_viewer(ip2, "Android".into()).unwrap();
+
+        let click = InputEvent::MouseDown {
+            button: MouseButton::Left,
+            x: Some(0.5),
+            y: Some(0.5),
+        };
+
+        // View-only by default -> rejected
+        assert_eq!(
+            hub.dispatch_input(g1.id(), click.clone()),
+            InputDispatchResult::ReadOnly
+        );
+
+        // Toggle control ON -> g1 owns lock, g2 ignored
+        assert_eq!(hub.toggle_control(), Some(true));
+        assert_eq!(
+            hub.dispatch_input(g1.id(), click.clone()),
+            InputDispatchResult::Dispatched
+        );
+        assert_eq!(
+            hub.dispatch_input(g2.id(), click.clone()),
+            InputDispatchResult::Ignored
+        );
+
+        // Dropping g1 transfers control to g2 on next input
+        drop(g1);
+        assert_eq!(
+            hub.dispatch_input(g2.id(), click.clone()),
+            InputDispatchResult::Dispatched
+        );
+
+        // Pause blocks input
+        hub.toggle_pause();
+        assert_eq!(
+            hub.dispatch_input(g2.id(), click),
+            InputDispatchResult::Ignored
+        );
     }
 
     #[test]
