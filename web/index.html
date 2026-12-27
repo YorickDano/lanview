@@ -3,6 +3,7 @@
 <head>
   <meta charset="utf-8" />
   <meta name="viewport" content="width=device-width, initial-scale=1.0, maximum-scale=1.0, user-scalable=no, viewport-fit=cover" />
+  <meta name="mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-capable" content="yes" />
   <meta name="apple-mobile-web-app-status-bar-style" content="black-translucent" />
   <title>lanview</title>
@@ -93,9 +94,11 @@
           <span id="stats-text">Connecting...</span>
         </div>
         <div class="hud-top-actions">
-          <button id="btn-fullscreen" class="hud-btn hidden" type="button" title="Toggle fullscreen">Full</button>
+          <button id="btn-control" class="hud-btn hidden" type="button" title="Toggle remote PC control">Control Off</button>
+          <button id="btn-audio" class="hud-btn hidden" type="button" title="Toggle PC audio">Audio Off</button>
           <button id="btn-transport" class="hud-btn hidden" type="button" title="Switch video transport">H.264</button>
           <button id="btn-reset-zoom" class="hud-btn hidden" type="button">1x</button>
+          <button id="btn-fullscreen" class="hud-btn" type="button" aria-label="Toggle fullscreen">Full</button>
           <button id="btn-hide-hud" class="hud-btn" type="button" aria-label="Hide controls">Hide</button>
         </div>
       </div>
@@ -111,6 +114,11 @@
           <button class="seg-btn" data-fps="30" type="button">30 fps</button>
           <button class="seg-btn active" data-fps="60" type="button">60 fps</button>
         </div>
+
+        <label id="volume-wrap" class="volume-wrap hidden" aria-label="Audio volume">
+          <span class="volume-label">Vol</span>
+          <input id="volume-slider" class="volume-slider" type="range" min="0" max="100" value="100" />
+        </label>
 
         <select id="monitor-select" class="monitor-select hidden" aria-label="Select monitor"></select>
       </div>

@@ -120,24 +120,48 @@ pub fn render_terminal_qr(url: &str) -> String {
     }
 }
 
+#[derive(Debug, Clone)]
+pub struct BannerConfig {
+    pub discovery: LanDiscovery,
+    pub port: u16,
+    pub max_clients: u16,
+    pub target_desc: String,
+    pub transport_desc: String,
+    pub audio_base_desc: String,
+    pub audio_enabled: bool,
+    pub control_available: bool,
+    pub window_mode: bool,
+}
+
 pub fn print_startup_banner(
-    discovery: &LanDiscovery,
-    port: u16,
+    cfg: &BannerConfig,
     pin: &str,
     qr_token: &str,
-    max_clients: u16,
-    target_desc: &str,
-    transport_desc: &str,
+    audio_muted: bool,
     control_enabled: bool,
-    window_mode: bool,
 ) {
-    let base_url = format!("http://{}:{port}", discovery.primary);
+    let base_url = format!("http://{}:{}", cfg.discovery.primary, cfg.port);
     let qr_url = format!("{base_url}/?t={qr_token}");
     let qr = render_terminal_qr(&qr_url);
-    let mode_label = if control_enabled && !window_mode {
-        "CONTROL"
+    let mode_label = if cfg.control_available && control_enabled && !cfg.window_mode {
+        "Control Ready"
     } else {
         "View-Only"
+    };
+    let audio_desc = if cfg.audio_enabled {
+        let state = if audio_muted { "Muted" } else { "Ready" };
+        format!("{} ({state})", cfg.audio_base_desc)
+    } else {
+        cfg.audio_base_desc.clone()
+    };
+    let control_desc = if cfg.window_mode {
+        "Disabled (--window)"
+    } else if !cfg.control_available {
+        "Disabled (--no-control)"
+    } else if control_enabled {
+        "Ready (toggle on phone, [c] to lock)"
+    } else {
+        "Locked by host ([c] to unlock)"
     };
 
     println!();
@@ -147,17 +171,19 @@ pub fn print_startup_banner(
     println!("{qr}");
     println!("  URL:         {base_url}");
     println!("  Manual PIN:  {pin}");
-    println!("  Target:      {target_desc}");
-    println!("  Transport:   {transport_desc}");
-    println!("  Control:     {mode_label}");
-    println!("  Max viewers: {max_clients}");
+    println!("  Target:      {}", cfg.target_desc);
+    println!("  Transport:   {}", cfg.transport_desc);
+    println!("  Audio:       {audio_desc}");
+    println!("  Control:     {control_desc}");
+    println!("  Max viewers: {}", cfg.max_clients);
 
-    let alts: Vec<String> = discovery
+    let alts: Vec<String> = cfg
+        .discovery
         .candidates
         .iter()
-        .filter(|c| c.ip != discovery.primary)
+        .filter(|c| c.ip != cfg.discovery.primary)
         .take(4)
-        .map(|c| format!("http://{}:{port} ({})", c.ip, c.name))
+        .map(|c| format!("http://{}:{} ({})", c.ip, cfg.port, c.name))
         .collect();
     if !alts.is_empty() {
         println!("  Other IPs:   {}", alts.join(", "));
@@ -166,11 +192,17 @@ pub fn print_startup_banner(
     println!("------------------------------------------------------------");
     println!("  Hint: If phone cannot connect, allow lanview.exe on Private");
     println!("        networks in Windows Firewall (or pass --ip <LAN_IP>).");
-    if window_mode {
-        println!("  Keys: [p] Pause/Resume   [k] Kick & Rotate   [q] Quit");
-    } else {
-        println!("  Keys: [c] Toggle Control  [p] Pause/Resume  [k] Kick & Rotate  [q] Quit");
+    let mut keys = Vec::new();
+    if cfg.control_available && !cfg.window_mode {
+        keys.push("[c] Lock Control");
     }
+    if cfg.audio_enabled {
+        keys.push("[a] Mute Audio");
+    }
+    keys.push("[p] Pause/Resume");
+    keys.push("[k] Kick & Rotate");
+    keys.push("[q] Quit");
+    println!("  Keys: {}", keys.join("  "));
     println!("============================================================");
     println!();
 }

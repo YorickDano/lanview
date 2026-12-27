@@ -143,6 +143,13 @@ html, body {
   background: #000;
 }
 
+#viewer-screen:fullscreen,
+#viewer-screen:-webkit-full-screen {
+  width: 100%;
+  height: 100%;
+  background: #000;
+}
+
 #screen,
 #video {
   display: block;
@@ -213,6 +220,7 @@ html, body {
 
 .hud.hud-hidden {
   opacity: 0;
+  visibility: hidden;
 }
 
 .hud-top,
@@ -227,6 +235,7 @@ html, body {
 .hud:not(.hud-hidden) .telemetry,
 .hud:not(.hud-hidden) .hud-top-actions,
 .hud:not(.hud-hidden) .control-group,
+.hud:not(.hud-hidden) .volume-wrap,
 .hud:not(.hud-hidden) .monitor-select {
   pointer-events: auto;
 }
@@ -272,6 +281,41 @@ html, body {
   cursor: pointer;
   backdrop-filter: blur(10px);
   -webkit-backdrop-filter: blur(10px);
+}
+
+.hud-btn.active {
+  background: var(--accent);
+  border-color: var(--accent);
+  color: #fff;
+}
+
+.hud-btn.muted-host {
+  border-color: var(--warn);
+  color: #fde68a;
+}
+
+.volume-wrap {
+  display: inline-flex;
+  align-items: center;
+  gap: 8px;
+  padding: 6px 12px;
+  border-radius: 12px;
+  background: var(--surface);
+  border: 1px solid var(--border);
+  backdrop-filter: blur(10px);
+  -webkit-backdrop-filter: blur(10px);
+}
+
+.volume-label {
+  font-size: 12px;
+  font-weight: 600;
+  color: var(--muted);
+}
+
+.volume-slider {
+  width: 84px;
+  accent-color: var(--accent);
+  cursor: pointer;
 }
 
 .hud-bottom {

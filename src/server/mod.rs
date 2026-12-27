@@ -268,23 +268,26 @@ mod tests {
 
     use crate::capture::CaptureTarget;
     use crate::encode::PipelineConfig;
+    use crate::server::hub::HubConfig;
 
     fn make_app(allow_non_private: bool) -> (Router, Arc<AuthManager>) {
         let auth = Arc::new(AuthManager::new());
-        let hub = Hub::new(
-            1,
-            PipelineConfig {
+        let hub = Hub::new(HubConfig {
+            max_clients: 1,
+            initial_config: PipelineConfig {
                 max_width: 1920,
                 max_height: 720,
                 quality: 75,
                 max_fps: 60,
             },
-            CaptureTarget::Monitor(0),
-            vec![],
-            true,
-            vec![Ipv4Addr::new(192, 168, 1, 42)],
-            false,
-        );
+            initial_target: CaptureTarget::Monitor(0),
+            initial_monitors: vec![],
+            webrtc_enabled: true,
+            audio_enabled: true,
+            audio_config: crate::audio::AudioConfig::default(),
+            candidate_ips: vec![Ipv4Addr::new(192, 168, 1, 42)],
+            control_available: false,
+        });
         let router = build_router(AppState {
             auth: Arc::clone(&auth),
             hub,

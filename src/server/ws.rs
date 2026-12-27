@@ -7,7 +7,7 @@ use futures_util::{SinkExt, StreamExt};
 use tracing::{debug, warn};
 
 use crate::protocol::{ClientMessage, ErrorCode, ServerMessage, TransportMode};
-use crate::server::hub::{Hub, InputDispatchResult, ViewerGuard};
+use crate::server::hub::{ControlToggleError, Hub, InputDispatchResult, ViewerGuard};
 use crate::server::webrtc::{WebRtcSession, start_webrtc_session};
 
 const MAX_IN_FLIGHT: usize = 3;
@@ -280,6 +280,32 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
                                             }
                                         }
                                     }
+                                    ClientMessage::SetAudio { enabled } => {
+                                        if let Err(msg) = guard.set_audio(enabled) {
+                                            let _ = send_json(&mut ws_tx, &ServerMessage::Error {
+                                                code: ErrorCode::AudioUnavailable,
+                                                message: msg.to_string(),
+                                            }).await;
+                                        }
+                                    }
+                                    ClientMessage::SetControl { enabled } => {
+                                        if let Err(err) = guard.set_control(enabled) {
+                                            let (code, message) = match err {
+                                                ControlToggleError::LockedByHost => (
+                                                    ErrorCode::ReadOnlyMode,
+                                                    "Remote control is locked on the host PC".to_string(),
+                                                ),
+                                                ControlToggleError::BusyByOtherViewer => (
+                                                    ErrorCode::ControlBusy,
+                                                    "Another viewer currently controls the host PC".to_string(),
+                                                ),
+                                            };
+                                            let _ = send_json(&mut ws_tx, &ServerMessage::Error {
+                                                code,
+                                                message,
+                                            }).await;
+                                        }
+                                    }
                                     ClientMessage::Ping { client_ts } => {
                                         let (server_fps, quality) = hub.current_telemetry();
                                         let pong = ServerMessage::Pong {
@@ -308,8 +334,11 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
                                         }
                                     }
                                     ClientMessage::InputEvent { payload } => {
-                                        if hub.dispatch_input(guard.id(), payload)
-                                            == InputDispatchResult::ReadOnly
+                                        if hub.dispatch_input(
+                                            guard.id(),
+                                            guard.is_control_active(),
+                                            payload,
+                                        ) == InputDispatchResult::ReadOnly
                                         {
                                             let now = Instant::now();
                                             let should_notify = last_readonly_err
@@ -355,6 +384,19 @@ pub async fn handle_socket(socket: WebSocket, hub: Arc<Hub>, guard: ViewerGuard)
             ctrl = control_rx.recv() => {
                 match ctrl {
                     Ok(msg) => {
+                        if matches!(
+                            msg,
+                            ServerMessage::Error {
+                                code: ErrorCode::AudioUnavailable,
+                                ..
+                            }
+                        ) {
+                            if !guard.is_audio_active() {
+                                continue;
+                            }
+                            // Drop listener count immediately so WASAPI stops retrying until user opts back in.
+                            let _ = guard.set_audio(false);
+                        }
                         if send_json(&mut ws_tx, &msg).await.is_err() {
                             break;
                         }

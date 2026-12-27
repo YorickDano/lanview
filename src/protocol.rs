@@ -158,6 +158,8 @@ pub enum ErrorCode {
     Kicked,
     WebrtcFailed,
     InputBlocked,
+    AudioUnavailable,
+    ControlBusy,
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize, PartialEq)]
@@ -166,7 +168,10 @@ pub enum ServerMessage {
     StreamMeta {
         protocol_version: u8,
         mode: StreamMode,
+        control_available: bool,
         webrtc_enabled: bool,
+        audio_enabled: bool,
+        audio_muted: bool,
         active_monitor_id: usize,
         width: u32,
         height: u32,
@@ -351,6 +356,12 @@ pub enum ClientMessage {
         #[serde(default)]
         reason: Option<String>,
     },
+    SetAudio {
+        enabled: bool,
+    },
+    SetControl {
+        enabled: bool,
+    },
     Ping {
         client_ts: u64,
     },
@@ -432,6 +443,16 @@ mod tests {
             }
         );
 
+        let audio: ClientMessage =
+            serde_json::from_str(r#"{"type":"set_audio","enabled":true}"#).expect("set_audio");
+        assert_eq!(audio, ClientMessage::SetAudio { enabled: true });
+        assert!(reject_if_read_only(&audio, StreamMode::ViewOnly).is_none());
+
+        let ctrl: ClientMessage =
+            serde_json::from_str(r#"{"type":"set_control","enabled":true}"#).expect("set_control");
+        assert_eq!(ctrl, ClientMessage::SetControl { enabled: true });
+        assert!(reject_if_read_only(&ctrl, StreamMode::ViewOnly).is_none());
+
         let input: ClientMessage = serde_json::from_str(
             r#"{"type":"input_event","payload":{"kind":"mouse_down","button":"left","x":0.5,"y":0.25}}"#,
         )
@@ -495,7 +516,10 @@ mod tests {
         let meta = ServerMessage::StreamMeta {
             protocol_version: PROTOCOL_VERSION,
             mode: StreamMode::ViewOnly,
+            control_available: true,
             webrtc_enabled: true,
+            audio_enabled: true,
+            audio_muted: false,
             active_monitor_id: 0,
             width: 1280,
             height: 720,
@@ -511,7 +535,30 @@ mod tests {
         let json: serde_json::Value = serde_json::to_value(&meta).expect("serialize");
         assert_eq!(json["type"], "stream_meta");
         assert_eq!(json["mode"], "view_only");
+        assert_eq!(json["control_available"], true);
         assert_eq!(json["webrtc_enabled"], true);
+        assert_eq!(json["audio_enabled"], true);
+        assert_eq!(json["audio_muted"], false);
         assert_eq!(json["monitors"][0]["is_primary"], true);
+
+        let audio_err = ServerMessage::Error {
+            code: ErrorCode::AudioUnavailable,
+            message: "No playback device".into(),
+        };
+        let err_str = serde_json::to_string(&audio_err).expect("serialize audio_unavailable");
+        assert!(err_str.contains(r#""code":"audio_unavailable""#));
+        let roundtrip: ServerMessage =
+            serde_json::from_str(&err_str).expect("deserialize audio_unavailable");
+        assert_eq!(roundtrip, audio_err);
+
+        let busy_err = ServerMessage::Error {
+            code: ErrorCode::ControlBusy,
+            message: "Busy".into(),
+        };
+        let busy_str = serde_json::to_string(&busy_err).expect("serialize control_busy");
+        assert!(busy_str.contains(r#""code":"control_busy""#));
+        let busy_rt: ServerMessage =
+            serde_json::from_str(&busy_str).expect("deserialize control_busy");
+        assert_eq!(busy_rt, busy_err);
     }
 }

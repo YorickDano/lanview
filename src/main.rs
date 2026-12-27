@@ -1,3 +1,4 @@
+mod audio;
 mod capture;
 mod cli;
 mod encode;
@@ -21,6 +22,8 @@ use tokio::net::TcpListener;
 use tracing::{info, warn};
 use xxhash_rust::xxh3::xxh3_64;
 
+use crate::audio::supervisor::spawn_audio_supervisor;
+use crate::audio::{AudioConfig, default_audio_capturer};
 use crate::capture::supervisor::spawn_capture_supervisor;
 use crate::capture::{CaptureSessionConfig, CaptureTarget, default_capturer};
 use crate::cli::{Cli, CodecMode};
@@ -28,10 +31,10 @@ use crate::cli::{Cli, CodecMode};
 use crate::encode::h264_mf::{MfH264Encoder, target_bitrate_bps};
 use crate::encode::jpeg::JpegEncoder;
 use crate::encode::{BgraScaler, FramePipeline, PipelineConfig, ProcessOutcome};
-use crate::network::{LanDiscovery, discover_lan_ip, print_startup_banner};
+use crate::network::{BannerConfig, discover_lan_ip, print_startup_banner};
 use crate::protocol::BINARY_HEADER_LEN;
 use crate::security::auth::AuthManager;
-use crate::server::hub::Hub;
+use crate::server::hub::{Hub, HubConfig};
 use crate::server::{AppState, build_router};
 
 #[tokio::main]
@@ -46,11 +49,28 @@ async fn main() -> Result<()> {
         .init();
 
     let cli = Cli::parse();
+    if cli.list_audio_devices {
+        return list_audio_devices();
+    }
     if cli.bench {
         return run_benchmark(&cli);
     }
 
     run_server(cli).await
+}
+
+fn list_audio_devices() -> Result<()> {
+    let devices = default_audio_capturer().enumerate_devices()?;
+    if devices.is_empty() {
+        println!("No active Windows audio playback devices found.");
+        return Ok(());
+    }
+    println!("Available playback audio devices ({}):", devices.len());
+    for (idx, dev) in devices.iter().enumerate() {
+        let marker = if dev.is_default { " [Default]" } else { "" };
+        println!("  [{idx}] {}{marker}", dev.name);
+    }
+    Ok(())
 }
 
 async fn run_server(cli: Cli) -> Result<()> {
@@ -81,10 +101,24 @@ async fn run_server(cli: Cli) -> Result<()> {
     };
 
     let webrtc_enabled = cli.codec != CodecMode::Jpeg;
+    let audio_enabled = webrtc_enabled && !cli.no_audio;
+    let audio_config = AudioConfig {
+        bitrate_kbps: cli.audio_bitrate,
+        device_filter: cli.audio_device.clone(),
+    };
     let transport_desc = match cli.codec {
         CodecMode::Auto => "WebRTC H.264 (GPU/SW) + JPEG fallback".to_string(),
         CodecMode::H264 => "WebRTC H.264 (GPU/SW)".to_string(),
         CodecMode::Jpeg => "JPEG over WebSocket".to_string(),
+    };
+    let audio_base_desc = if !webrtc_enabled {
+        "Disabled (requires WebRTC)".to_string()
+    } else if cli.no_audio {
+        "Disabled (--no-audio)".to_string()
+    } else if let Some(ref dev) = cli.audio_device {
+        format!("Opus {} kbps (device \"{}\")", cli.audio_bitrate, dev.trim())
+    } else {
+        format!("Opus {} kbps", cli.audio_bitrate)
     };
 
     let initial_config = PipelineConfig {
@@ -105,49 +139,59 @@ async fn run_server(cli: Cli) -> Result<()> {
     }
 
     let window_mode = matches!(initial_target, CaptureTarget::Window(_));
-    if cli.control && window_mode {
+    let control_available = !cli.no_control && !window_mode;
+    if !cli.no_control && window_mode {
         println!("[!] Remote control is disabled in --window mode (requires full monitor capture).");
     }
-    if cli.control && cli.no_cursor && !window_mode {
-        println!("[!] Warning: --no-cursor is set with --control; cursor will not be visible on phone.");
+    if control_available && cli.no_cursor {
+        println!("[!] Warning: --no-cursor is set while remote control is available; cursor will not be visible on phone.");
     }
 
     let auth = Arc::new(AuthManager::new());
-    let hub = Hub::new(
-        usize::from(cli.max_clients),
+    let hub = Hub::new(HubConfig {
+        max_clients: usize::from(cli.max_clients),
         initial_config,
         initial_target,
-        monitors,
+        initial_monitors: monitors,
         webrtc_enabled,
+        audio_enabled,
+        audio_config,
         candidate_ips,
-        cli.control,
-    );
+        control_available,
+    });
+
+    let banner_cfg = BannerConfig {
+        discovery,
+        port: bound_port,
+        max_clients: cli.max_clients,
+        target_desc,
+        transport_desc,
+        audio_base_desc,
+        audio_enabled,
+        control_available,
+        window_mode,
+    };
 
     let secrets = auth.current_secrets();
     print_startup_banner(
-        &discovery,
-        bound_port,
+        &banner_cfg,
         &secrets.pin,
         &secrets.qr_token,
-        cli.max_clients,
-        &target_desc,
-        &transport_desc,
+        hub.is_audio_muted(),
         hub.is_control_enabled(),
-        window_mode,
     );
 
     let capture_thread = spawn_capture_supervisor(capturer, Arc::clone(&hub), !cli.no_cursor);
+    let audio_thread = if audio_enabled {
+        Some(spawn_audio_supervisor(
+            default_audio_capturer(),
+            Arc::clone(&hub),
+        ))
+    } else {
+        None
+    };
 
-    let hotkey_handle = spawn_host_hotkeys(
-        Arc::clone(&hub),
-        Arc::clone(&auth),
-        discovery.clone(),
-        bound_port,
-        cli.max_clients,
-        target_desc,
-        transport_desc,
-        window_mode,
-    );
+    let hotkey_handle = spawn_host_hotkeys(Arc::clone(&hub), Arc::clone(&auth), banner_cfg);
 
     let hub_ctrlc = Arc::clone(&hub);
     tokio::spawn(async move {
@@ -184,6 +228,11 @@ async fn run_server(cli: Cli) -> Result<()> {
     hub.trigger_shutdown();
     if let Err(err) = capture_thread.join() {
         warn!("capture supervisor thread join error: {err:?}");
+    }
+    if let Some(h) = audio_thread
+        && let Err(err) = h.join()
+    {
+        warn!("audio supervisor thread join error: {err:?}");
     }
     if let Some(h) = hotkey_handle {
         let _ = h.join();
@@ -231,12 +280,7 @@ impl Drop for RawModeGuard {
 fn spawn_host_hotkeys(
     hub: Arc<Hub>,
     auth: Arc<AuthManager>,
-    discovery: LanDiscovery,
-    port: u16,
-    max_clients: u16,
-    target_desc: String,
-    transport_desc: String,
-    window_mode: bool,
+    banner_cfg: BannerConfig,
 ) -> Option<std::thread::JoinHandle<()>> {
     if !std::io::stdin().is_terminal() {
         return None;
@@ -279,13 +323,28 @@ fn spawn_host_hotkeys(
                         let _ = terminal::disable_raw_mode();
                         match hub.toggle_control() {
                             Some(true) => {
-                                println!("[!] Remote control ENABLED (press 'c' to disable)");
+                                println!("[!] Remote control UNLOCKED (toggleable on phone, press 'c' to lock)");
                             }
                             Some(false) => {
-                                println!("[!] Remote control DISABLED (view-only)");
+                                println!("[!] Remote control LOCKED by host (press 'c' to unlock)");
                             }
                             None => {
-                                println!("[!] Remote control unavailable in --window mode");
+                                println!("[!] Remote control disabled for this session");
+                            }
+                        }
+                        let _ = terminal::enable_raw_mode();
+                    }
+                    KeyCode::Char('a') | KeyCode::Char('A') => {
+                        let _ = terminal::disable_raw_mode();
+                        match hub.toggle_audio_mute() {
+                            Some(true) => {
+                                println!("[!] Host audio MUTED (press 'a' to unmute)");
+                            }
+                            Some(false) => {
+                                println!("[!] Host audio UNMUTED");
+                            }
+                            None => {
+                                println!("[!] Audio is disabled for this session");
                             }
                         }
                         let _ = terminal::enable_raw_mode();
@@ -306,15 +365,11 @@ fn spawn_host_hotkeys(
                         let _ = terminal::disable_raw_mode();
                         println!("[!] Kicked all viewers and rotated PIN + QR token.");
                         print_startup_banner(
-                            &discovery,
-                            port,
+                            &banner_cfg,
                             &secrets.pin,
                             &secrets.qr_token,
-                            max_clients,
-                            &target_desc,
-                            &transport_desc,
+                            hub.is_audio_muted(),
                             hub.is_control_enabled(),
-                            window_mode,
                         );
                         let _ = terminal::enable_raw_mode();
                     }
@@ -340,6 +395,7 @@ struct BenchStats {
     encoded: u64,
     keyframes: u64,
     skipped_static: u64,
+    total_copy_us: u64,
     total_hash_us: u64,
     total_resize_us: u64,
     total_encode_us: u64,
@@ -380,6 +436,7 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
             encoded: 0,
             keyframes: 0,
             skipped_static: 0,
+            total_copy_us: 0,
             total_hash_us: 0,
             total_resize_us: 0,
             total_encode_us: 0,
@@ -420,12 +477,14 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
             min_update_interval_ms: None,
         },
         Arc::clone(&stop_flag),
+        None,
         Box::new(move |frame| {
             let mut st = stats_cb.0.lock().unwrap();
             if st.done {
                 return;
             }
             st.arrived += 1;
+            st.total_copy_us += frame.copy_us;
             st.src_dims = (frame.width, frame.height);
 
             if bench_h264 {
@@ -570,6 +629,7 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
         encoded: guard.encoded,
         keyframes: guard.keyframes,
         skipped_static: guard.skipped_static,
+        total_copy_us: guard.total_copy_us,
         total_hash_us: guard.total_hash_us,
         total_resize_us: guard.total_resize_us,
         total_encode_us: guard.total_encode_us,
@@ -599,13 +659,14 @@ fn run_benchmark(cli: &Cli) -> Result<()> {
     );
     if summary.encoded > 0 {
         let enc = summary.encoded as f64;
+        let avg_copy = (summary.total_copy_us as f64) / (summary.arrived.max(1) as f64) / 1000.0;
         let avg_hash = (summary.total_hash_us as f64) / (summary.arrived.max(1) as f64) / 1000.0;
         let avg_resize = (summary.total_resize_us as f64) / enc / 1000.0;
         let avg_encode = (summary.total_encode_us as f64) / enc / 1000.0;
         let avg_total = (summary.total_pipeline_us as f64) / enc / 1000.0;
         let avg_kb = (summary.total_bytes as f64) / enc / 1024.0;
         println!(
-            "Avg time:   hash={avg_hash:.2}ms, resize={avg_resize:.2}ms, encode={avg_encode:.2}ms, total={avg_total:.2}ms"
+            "Avg time:   copy={avg_copy:.2}ms, hash={avg_hash:.2}ms, resize={avg_resize:.2}ms, encode={avg_encode:.2}ms, total={avg_total:.2}ms"
         );
         println!("Avg frame:  {avg_kb:.1} KB (quality={})", cli.quality);
     }

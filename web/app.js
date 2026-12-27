@@ -44,10 +44,14 @@
   const hud = document.getElementById('hud');
   const connDot = document.getElementById('conn-dot');
   const statsText = document.getElementById('stats-text');
-  const btnFullscreen = document.getElementById('btn-fullscreen');
+  const btnControl = document.getElementById('btn-control');
+  const btnAudio = document.getElementById('btn-audio');
   const btnTransport = document.getElementById('btn-transport');
   const btnResetZoom = document.getElementById('btn-reset-zoom');
+  const btnFullscreen = document.getElementById('btn-fullscreen');
   const btnHideHud = document.getElementById('btn-hide-hud');
+  const volumeWrap = document.getElementById('volume-wrap');
+  const volumeSlider = document.getElementById('volume-slider');
   const monitorSelect = document.getElementById('monitor-select');
   const presetBtns = Array.from(document.querySelectorAll('[data-preset]'));
   const fpsBtns = Array.from(document.querySelectorAll('[data-fps]'));
@@ -55,24 +59,47 @@
   // Connection & transport state
   let ws = null;
   let pc = null;
+  let remoteStream = null;
   let webrtcFallbackTimer = null;
   let reconnectTimer = null;
   let reconnectAttempt = 0;
   let pingTimer = null;
   let shouldReconnect = true;
   let wakeLock = null;
+  let toastTimer = null;
 
   let serverWebrtcEnabled = false;
+  let serverAudioEnabled = false;
+  let serverControlAvailable = false;
+  let hostAudioMuted = false;
+  let userAudioEnabled = false;
+  let userControlEnabled = false;
   let preferredTransport = 'webrtc'; // 'webrtc' | 'jpeg'
   let activeTransport = 'jpeg';      // 'webrtc' | 'jpeg'
+  let initialTransportStarted = false;
   let hostBlanked = false;
-  let streamMode = 'view_only';      // 'view_only' | 'control'
+  let streamMode = 'view_only';      // host permission: 'view_only' | 'control'
   let inputMode = 'touch';           // 'touch' | 'trackpad' | 'pan'
   let keyboardOpen = false;
   let composingText = false;
   const stickyMods = new Set();      // 'control' | 'alt' | 'shift' | 'meta'
   const KBD_SENTINEL = '\u200B';
-  let toastTimer = null;
+
+  const isIOS = /iP(hone|ad|od)/.test(navigator.userAgent)
+    || (navigator.platform === 'MacIntel' && navigator.maxTouchPoints > 1);
+  let savedVolume = 1.0;
+  try {
+    const rawVol = localStorage.getItem('lanview_vol');
+    if (rawVol !== null) {
+      const parsed = Number(rawVol);
+      if (Number.isFinite(parsed) && parsed >= 0 && parsed <= 1) {
+        savedVolume = parsed;
+      }
+    }
+  } catch (_) {}
+  if (volumeSlider) {
+    volumeSlider.value = String(Math.round(savedVolume * 100));
+  }
 
   function showToast(text, durationMs = 3600) {
     if (!toastEl) return;
@@ -90,10 +117,15 @@
   let pendingFrame = null;
 
   // Telemetry state
+  const hasVideoFrameCb = typeof HTMLVideoElement !== 'undefined'
+    && typeof HTMLVideoElement.prototype.requestVideoFrameCallback === 'function';
+  let videoFrameCbId = null;
+  let videoFrameCountWindow = 0;
   let frameCountWindow = 0;
   let bytesWindow = 0;
   let lastStatSample = performance.now();
   let lastRtcBytes = 0;
+  let lastRtcFramesDecoded = 0;
   let lastRtcStatsTime = performance.now();
   let clientFps = 0;
   let kbps = 0;
@@ -170,10 +202,164 @@
   function updateTransportButton() {
     if (!serverWebrtcEnabled) {
       btnTransport.classList.add('hidden');
+    } else {
+      btnTransport.classList.remove('hidden');
+      btnTransport.textContent = activeTransport === 'webrtc' ? 'H.264' : 'JPEG';
+    }
+    updateFullscreenButton();
+    updateAudioUi();
+  }
+
+  function isRtcConnected() {
+    return !!(pc && (
+      pc.connectionState === 'connected' ||
+      pc.iceConnectionState === 'connected' ||
+      pc.iceConnectionState === 'completed'
+    ));
+  }
+
+  function syncAudioPlaybackElement() {
+    const audible = serverAudioEnabled
+      && activeTransport === 'webrtc'
+      && userAudioEnabled
+      && !hostAudioMuted
+      && !hostBlanked;
+    videoEl.muted = !audible;
+    if (!isIOS) {
+      videoEl.volume = savedVolume;
+    }
+  }
+
+  function updateAudioUi() {
+    const audioSupported = serverAudioEnabled && activeTransport === 'webrtc';
+    if (!audioSupported) {
+      if (btnAudio) btnAudio.classList.add('hidden');
+      if (volumeWrap) volumeWrap.classList.add('hidden');
+      syncAudioPlaybackElement();
       return;
     }
-    btnTransport.classList.remove('hidden');
-    btnTransport.textContent = activeTransport === 'webrtc' ? 'H.264' : 'JPEG';
+
+    if (btnAudio) {
+      btnAudio.classList.remove('hidden');
+      btnAudio.classList.toggle('active', userAudioEnabled && !hostAudioMuted);
+      btnAudio.classList.toggle('muted-host', hostAudioMuted);
+      btnAudio.textContent = hostAudioMuted
+        ? 'Host Muted'
+        : (userAudioEnabled ? 'Audio ON' : 'Audio Off');
+    }
+
+    if (volumeWrap) {
+      volumeWrap.classList.toggle('hidden', isIOS || !userAudioEnabled || hostAudioMuted);
+    }
+
+    syncAudioPlaybackElement();
+  }
+
+  function setUserAudio(enabled) {
+    if (enabled) {
+      if (!serverAudioEnabled || activeTransport !== 'webrtc') {
+        showToast('Audio requires H.264 / WebRTC mode');
+        return;
+      }
+      if (hostAudioMuted) {
+        showToast('Audio is muted on the host PC (press "a" on PC to unmute)');
+        return;
+      }
+      userAudioEnabled = true;
+      syncAudioPlaybackElement();
+      videoEl.play().catch(() => {});
+      sendControl({ type: 'set_audio', enabled: true });
+    } else {
+      userAudioEnabled = false;
+      syncAudioPlaybackElement();
+      sendControl({ type: 'set_audio', enabled: false });
+    }
+    updateAudioUi();
+  }
+
+  function isFullscreen() {
+    return !!(
+      document.fullscreenElement ||
+      document.webkitFullscreenElement ||
+      videoEl.webkitDisplayingFullscreen
+    );
+  }
+
+  function canUseContainerFullscreen() {
+    return !!(
+      viewerScreen.requestFullscreen ||
+      viewerScreen.webkitRequestFullscreen ||
+      document.documentElement.requestFullscreen ||
+      document.documentElement.webkitRequestFullscreen
+    );
+  }
+
+  function canUseVideoFullscreen() {
+    return activeTransport === 'webrtc' && typeof videoEl.webkitEnterFullscreen === 'function';
+  }
+
+  function updateFullscreenButton() {
+    if (!btnFullscreen) return;
+    const supported = canUseContainerFullscreen() || canUseVideoFullscreen();
+    btnFullscreen.classList.toggle('hidden', !supported);
+    btnFullscreen.textContent = isFullscreen() ? 'Exit' : 'Full';
+  }
+
+  async function toggleFullscreen() {
+    try {
+      if (isFullscreen()) {
+        if (document.exitFullscreen) {
+          await document.exitFullscreen();
+        } else if (document.webkitExitFullscreen) {
+          document.webkitExitFullscreen();
+        } else if (typeof videoEl.webkitExitFullscreen === 'function') {
+          videoEl.webkitExitFullscreen();
+        }
+        return;
+      }
+
+      const target = viewerScreen.requestFullscreen || viewerScreen.webkitRequestFullscreen
+        ? viewerScreen
+        : document.documentElement;
+
+      if (target.requestFullscreen) {
+        try {
+          await target.requestFullscreen({ navigationUI: 'hide' });
+        } catch (_) {
+          await target.requestFullscreen();
+        }
+      } else if (target.webkitRequestFullscreen) {
+        target.webkitRequestFullscreen();
+      } else if (canUseVideoFullscreen()) {
+        videoEl.webkitEnterFullscreen();
+      }
+    } catch (_) {
+      // Fallback to native iOS video fullscreen if container requestFullscreen rejected.
+      if (canUseVideoFullscreen()) {
+        try { videoEl.webkitEnterFullscreen(); } catch (_) {}
+      }
+    } finally {
+      updateFullscreenButton();
+    }
+  }
+
+  function startVideoFrameCounter() {
+    if (!hasVideoFrameCb || videoFrameCbId !== null) return;
+    const onVideoFrame = () => {
+      videoFrameCbId = null;
+      if (activeTransport !== 'webrtc' || !videoEl.srcObject) return;
+      videoFrameCountWindow += 1;
+      videoFrameCbId = videoEl.requestVideoFrameCallback(onVideoFrame);
+    };
+    videoFrameCbId = videoEl.requestVideoFrameCallback(onVideoFrame);
+  }
+
+  function stopVideoFrameCounter() {
+    if (hasVideoFrameCb && videoFrameCbId !== null && typeof videoEl.cancelVideoFrameCallback === 'function') {
+      try { videoEl.cancelVideoFrameCallback(videoFrameCbId); } catch (_) {}
+    }
+    videoFrameCbId = null;
+    videoFrameCountWindow = 0;
   }
 
   function clearCanvas() {
@@ -183,10 +369,14 @@
     }
   }
 
+  function isControlActive() {
+    return serverControlAvailable && streamMode === 'control' && userControlEnabled;
+  }
+
   function updateTelemetryUi() {
     const tag = activeTransport === 'webrtc' ? 'H.264' : 'JPEG';
     const parts = [tag];
-    if (streamMode === 'control') parts.push('CTRL');
+    if (isControlActive()) parts.push('CTRL');
     parts.push(`${clientFps} fps`);
     if (rttMs !== null) parts.push(`${Math.round(rttMs)} ms`);
     parts.push(`${kbps} KB/s`);
@@ -197,19 +387,19 @@
   }
 
   function sendInput(payload) {
-    if (streamMode !== 'control' || hostBlanked) return;
+    if (!isControlActive() || hostBlanked) return;
     sendControl({ type: 'input_event', payload });
   }
 
   function releaseAllRemoteInput() {
     clearStickyMods(false);
-    if (ws && ws.readyState === WebSocket.OPEN && streamMode === 'control') {
+    if (ws && ws.readyState === WebSocket.OPEN && isControlActive()) {
       sendControl({ type: 'input_event', payload: { kind: 'release_all' } });
     }
   }
 
   function syncDockPosition() {
-    if (streamMode !== 'control' || keyboardOpen) {
+    if (!isControlActive() || keyboardOpen) {
       controlDock.classList.add('hidden');
       return;
     }
@@ -217,8 +407,43 @@
     controlDock.classList.toggle('hud-open', !hud.classList.contains('hud-hidden'));
   }
 
+  function updateControlButton() {
+    if (!btnControl) return;
+    if (!serverControlAvailable) {
+      btnControl.classList.add('hidden');
+      return;
+    }
+    const hostLocked = streamMode !== 'control';
+    btnControl.classList.remove('hidden');
+    btnControl.classList.toggle('active', userControlEnabled && !hostLocked);
+    btnControl.classList.toggle('muted-host', hostLocked);
+    btnControl.textContent = hostLocked
+      ? 'Ctrl Locked'
+      : (userControlEnabled ? 'Control ON' : 'Control Off');
+  }
+
+  function setUserControl(enabled) {
+    if (enabled) {
+      if (!serverControlAvailable) return;
+      if (streamMode !== 'control') {
+        showToast('Control is locked on the host PC (press "c" on PC to unlock)');
+        return;
+      }
+      userControlEnabled = true;
+      sendControl({ type: 'set_control', enabled: true });
+    } else {
+      cancelTouchSession();
+      closeKeyboard(false);
+      releaseAllRemoteInput();
+      userControlEnabled = false;
+      sendControl({ type: 'set_control', enabled: false });
+    }
+    syncControlUi();
+  }
+
   function syncControlUi() {
-    if (streamMode !== 'control') {
+    updateControlButton();
+    if (!isControlActive()) {
       cancelTouchSession();
       closeKeyboard(false);
       controlDock.classList.add('hidden');
@@ -291,26 +516,28 @@
   setInterval(async () => {
     if (!ws || ws.readyState !== WebSocket.OPEN) return;
 
-    if (activeTransport === 'webrtc' && pc && pc.connectionState === 'connected') {
+    if (activeTransport === 'webrtc' && isRtcConnected()) {
       try {
         const stats = await pc.getStats();
         const now = performance.now();
         const dt = Math.max(0.2, (now - lastRtcStatsTime) / 1000);
+        let statFps = null;
+        let framesDecoded = null;
+        let totalBytes = 0;
+        let sawBytes = false;
         stats.forEach((report) => {
-          if (report.type === 'inbound-rtp' && report.kind === 'video') {
-            if (typeof report.framesPerSecond === 'number') {
-              clientFps = Math.round(report.framesPerSecond);
-            }
+          if (report.type === 'inbound-rtp' && (report.kind === 'video' || report.kind === 'audio')) {
             if (typeof report.bytesReceived === 'number') {
-              if (lastRtcBytes > 0 && report.bytesReceived >= lastRtcBytes) {
-                kbps = Math.round(((report.bytesReceived - lastRtcBytes) / 1024) / dt);
-              }
-              lastRtcBytes = report.bytesReceived;
-              lastRtcStatsTime = now;
+              totalBytes += report.bytesReceived;
+              sawBytes = true;
             }
-            if (report.frameWidth > 0 && report.frameHeight > 0) {
-              streamWidth = report.frameWidth;
-              streamHeight = report.frameHeight;
+            if (report.kind === 'video') {
+              if (typeof report.framesPerSecond === 'number') statFps = report.framesPerSecond;
+              if (typeof report.framesDecoded === 'number') framesDecoded = report.framesDecoded;
+              if (report.frameWidth > 0 && report.frameHeight > 0) {
+                streamWidth = report.frameWidth;
+                streamHeight = report.frameHeight;
+              }
             }
           } else if (report.type === 'candidate-pair' && report.state === 'succeeded') {
             if (typeof report.currentRoundTripTime === 'number') {
@@ -318,6 +545,24 @@
             }
           }
         });
+        if (sawBytes) {
+          if (lastRtcBytes > 0 && totalBytes >= lastRtcBytes) {
+            kbps = Math.round(((totalBytes - lastRtcBytes) / 1024) / dt);
+          }
+          lastRtcBytes = totalBytes;
+        }
+        const decFps = framesDecoded !== null ? Math.round(Math.max(0, framesDecoded - lastRtcFramesDecoded) / dt) : null;
+        if (framesDecoded !== null) lastRtcFramesDecoded = framesDecoded;
+
+        if (hasVideoFrameCb && videoFrameCbId !== null) {
+          clientFps = Math.round(videoFrameCountWindow / dt);
+          videoFrameCountWindow = 0;
+        } else if (decFps !== null) {
+          clientFps = decFps;
+        } else if (statFps !== null) {
+          clientFps = Math.round(statFps);
+        }
+        lastRtcStatsTime = now;
         updateTelemetryUi();
         return;
       } catch (_) {
@@ -349,6 +594,7 @@
 
   // --- WebRTC H.264 Transport ---
   function closeWebRtc() {
+    stopVideoFrameCounter();
     if (webrtcFallbackTimer) {
       clearTimeout(webrtcFallbackTimer);
       webrtcFallbackTimer = null;
@@ -360,13 +606,21 @@
       try { pc.close(); } catch (_) {}
       pc = null;
     }
+    remoteStream = null;
     videoEl.srcObject = null;
+    videoEl.muted = true;
     lastRtcBytes = 0;
+    lastRtcFramesDecoded = 0;
   }
 
   function activateJpegFallback(reason) {
+    const hadAudio = userAudioEnabled;
     closeWebRtc();
     activeTransport = 'jpeg';
+    if (hadAudio) {
+      userAudioEnabled = false;
+      showToast('Audio unavailable in JPEG mode');
+    }
     updateTransportButton();
     syncMediaVisibility();
     sendControl({ type: 'set_transport', mode: 'jpeg', reason: reason || undefined });
@@ -396,14 +650,41 @@
     try {
       const peer = new RTCPeerConnection({ iceServers: [] });
       pc = peer;
+      remoteStream = new MediaStream();
       peer.addTransceiver('video', { direction: 'recvonly' });
+      if (serverAudioEnabled) {
+        peer.addTransceiver('audio', { direction: 'recvonly' });
+      }
 
       peer.ontrack = (ev) => {
         if (pc !== peer) return;
-        const stream = (ev.streams && ev.streams[0]) ? ev.streams[0] : new MediaStream([ev.track]);
-        videoEl.srcObject = stream;
+        // Zero playout hint applies to video only; audio keeps a normal Wi-Fi jitter buffer.
+        if (ev.track.kind === 'video' && ev.receiver) {
+          if ('playoutDelayHint' in ev.receiver) {
+            try { ev.receiver.playoutDelayHint = 0; } catch (_) {}
+          }
+          if ('jitterBufferTarget' in ev.receiver) {
+            try { ev.receiver.jitterBufferTarget = 0; } catch (_) {}
+          }
+        }
+        if (!remoteStream) {
+          remoteStream = new MediaStream();
+        }
+        if (!remoteStream.getTracks().includes(ev.track)) {
+          remoteStream.addTrack(ev.track);
+        }
+        if (videoEl.srcObject !== remoteStream) {
+          videoEl.srcObject = remoteStream;
+        }
+        if (ev.track.kind === 'video') {
+          lastRtcStatsTime = performance.now();
+          videoFrameCountWindow = 0;
+          startVideoFrameCounter();
+          syncMediaVisibility();
+          updateFullscreenButton();
+        }
+        syncAudioPlaybackElement();
         videoEl.play().catch(() => {});
-        syncMediaVisibility();
       };
 
       const checkConnected = () => {
@@ -419,9 +700,15 @@
             setConnDot('live');
             setStatusOverlay(false);
           }
+          if (userAudioEnabled && serverAudioEnabled) {
+            sendControl({ type: 'set_audio', enabled: true });
+          }
+          updateAudioUi();
           videoEl.play().catch(() => {});
         } else if (ice === 'failed' || conn === 'failed') {
-          activateJpegFallback('WebRTC connection failed; switched to JPEG');
+          activateJpegFallback(
+            `WebRTC connection failed (ice=${ice}, conn=${conn}, sig=${peer.signalingState}); switched to JPEG`
+          );
         }
       };
 
@@ -473,6 +760,7 @@
   }
 
   function cleanupWs() {
+    initialTransportStarted = false;
     cancelTouchSession();
     clearStickyMods(false);
     closeWebRtc();
@@ -582,8 +870,11 @@
 
     switch (msg.type) {
       case 'stream_meta': {
-        const firstNegotiation = !pc && activeTransport !== 'webrtc';
+        const firstNegotiation = !initialTransportStarted;
         serverWebrtcEnabled = !!msg.webrtc_enabled;
+        serverAudioEnabled = !!msg.audio_enabled;
+        hostAudioMuted = !!msg.audio_muted;
+        serverControlAvailable = !!msg.control_available;
         streamMode = msg.mode === 'control' ? 'control' : 'view_only';
         streamWidth = msg.width || streamWidth;
         streamHeight = msg.height || streamHeight;
@@ -595,14 +886,20 @@
         }
         populateMonitors(msg.monitors || [], msg.active_monitor_id);
         updateTransportButton();
+        if (firstNegotiation && userControlEnabled && serverControlAvailable && streamMode === 'control') {
+          sendControl({ type: 'set_control', enabled: true });
+        }
         syncControlUi();
 
         if (firstNegotiation) {
+          initialTransportStarted = true;
           if (serverWebrtcEnabled && preferredTransport === 'webrtc') {
             startWebRtc();
           } else {
             activateJpegFallback();
           }
+        } else if (activeTransport === 'webrtc' && userAudioEnabled && !hostAudioMuted) {
+          videoEl.play().catch(() => {});
         }
         updateTelemetryUi();
         break;
@@ -621,6 +918,7 @@
         if (msg.state === 'active') {
           hostBlanked = false;
           syncMediaVisibility();
+          updateAudioUi();
           setConnDot('live');
           setStatusOverlay(false);
           if (activeTransport === 'webrtc') {
@@ -631,6 +929,7 @@
           cancelTouchSession();
           clearCanvas();
           syncMediaVisibility();
+          updateAudioUi();
           setConnDot('connecting');
           setStatusOverlay(true, msg.message || 'Stream paused by host', false);
         } else if (msg.state === 'locked') {
@@ -638,6 +937,7 @@
           cancelTouchSession();
           clearCanvas();
           syncMediaVisibility();
+          updateAudioUi();
           setConnDot('connecting');
           setStatusOverlay(true, msg.message || 'Host screen locked', true);
         } else {
@@ -666,9 +966,18 @@
           activateJpegFallback(msg.message);
         } else if (msg.code === 'read_only_mode') {
           streamMode = 'view_only';
+          userControlEnabled = false;
           syncControlUi();
+          if (msg.message) showToast(msg.message);
+        } else if (msg.code === 'control_busy') {
+          userControlEnabled = false;
+          syncControlUi();
+          showToast(msg.message || 'Another viewer currently controls the host PC');
         } else if (msg.code === 'input_blocked') {
           showToast(msg.message || 'Blocked by Windows (Admin window in focus). Run lanview as Admin.');
+        } else if (msg.code === 'audio_unavailable') {
+          setUserAudio(false);
+          showToast(msg.message || 'PC audio unavailable');
         }
         break;
       }
@@ -781,36 +1090,23 @@
     hideHud();
   });
 
-  // --- Fullscreen Toggle ---
-  const fsEl = document.documentElement;
-  const canFullscreen = !!(fsEl.requestFullscreen || fsEl.webkitRequestFullscreen);
+  btnFullscreen.addEventListener('click', (e) => {
+    e.stopPropagation();
+    toggleFullscreen();
+    resetHudHideTimer();
+  });
 
-  function isFullscreen() {
-    return !!(document.fullscreenElement || document.webkitFullscreenElement);
-  }
-
-  function updateFullscreenButton() {
-    if (!canFullscreen || !btnFullscreen) return;
-    btnFullscreen.classList.remove('hidden');
-    btnFullscreen.textContent = isFullscreen() ? 'Exit' : 'Full';
-  }
-
-  if (canFullscreen && btnFullscreen) {
+  document.addEventListener('fullscreenchange', () => {
     updateFullscreenButton();
-    btnFullscreen.addEventListener('click', (e) => {
-      e.stopPropagation();
-      if (isFullscreen()) {
-        const exit = document.exitFullscreen || document.webkitExitFullscreen;
-        if (exit) Promise.resolve(exit.call(document)).catch(() => {});
-      } else {
-        const req = fsEl.requestFullscreen || fsEl.webkitRequestFullscreen;
-        if (req) Promise.resolve(req.call(fsEl)).catch(() => {});
-      }
-      resetHudHideTimer();
-    });
-    document.addEventListener('fullscreenchange', updateFullscreenButton);
-    document.addEventListener('webkitfullscreenchange', updateFullscreenButton);
-  }
+    clampTransform();
+  });
+  document.addEventListener('webkitfullscreenchange', () => {
+    updateFullscreenButton();
+    clampTransform();
+  });
+  videoEl.addEventListener('webkitbeginfullscreen', updateFullscreenButton);
+  videoEl.addEventListener('webkitendfullscreen', updateFullscreenButton);
+  updateFullscreenButton();
 
   // --- Floating Control Dock & Virtual Keyboard ---
   controlDock.addEventListener('pointerdown', (e) => e.stopPropagation());
@@ -854,7 +1150,7 @@
   }
 
   function openKeyboard() {
-    if (streamMode !== 'control') return;
+    if (!isControlActive()) return;
     cancelTouchSession();
     activePointers.clear();
     keyboardOpen = true;
@@ -1068,6 +1364,41 @@
     resetHudHideTimer();
   });
 
+  if (btnControl) {
+    btnControl.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setUserControl(!userControlEnabled);
+      resetHudHideTimer();
+    });
+  }
+
+  if (btnAudio) {
+    btnAudio.addEventListener('click', (e) => {
+      e.stopPropagation();
+      setUserAudio(!userAudioEnabled);
+      resetHudHideTimer();
+    });
+  }
+
+  if (volumeSlider) {
+    volumeSlider.addEventListener('input', (e) => {
+      e.stopPropagation();
+      const val = Number(volumeSlider.value);
+      if (Number.isFinite(val)) {
+        savedVolume = Math.min(1, Math.max(0, val / 100));
+        if (!isIOS) {
+          videoEl.volume = savedVolume;
+        }
+        try { localStorage.setItem('lanview_vol', String(savedVolume)); } catch (_) {}
+      }
+      resetHudHideTimer();
+    });
+    volumeSlider.addEventListener('click', (e) => {
+      e.stopPropagation();
+      resetHudHideTimer();
+    });
+  }
+
   btnTransport.addEventListener('click', (e) => {
     e.stopPropagation();
     if (!serverWebrtcEnabled) return;
@@ -1244,7 +1575,7 @@
   }
 
   function isControlGestureActive() {
-    return streamMode === 'control' && !hostBlanked && inputMode !== 'pan';
+    return isControlActive() && !hostBlanked && inputMode !== 'pan';
   }
 
   function pointerDistance(a, b) {

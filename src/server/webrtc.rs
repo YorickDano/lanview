@@ -5,8 +5,9 @@ use std::time::{Duration, Instant};
 use anyhow::{Context, Result};
 use str0m::change::SdpOffer;
 use str0m::format::Codec;
-use str0m::media::{MediaKind, MediaTime, Mid, Pt};
+use str0m::media::{Frequency, MediaKind, MediaTime, Mid, Pt};
 use str0m::net::{Protocol, Receive};
+use str0m::rtp::Extension;
 use str0m::{Candidate, Event, IceConnectionState, Input, Output, Rtc};
 use tokio::net::UdpSocket;
 use tokio::sync::broadcast;
@@ -39,8 +40,12 @@ pub async fn start_webrtc_session(
         .context("failed to bind ephemeral UDP socket for WebRTC")?;
     let local_port = udp.local_addr()?.port();
 
-    let (mut rtc, answer_sdp, primary_local_addr) =
-        build_rtc_and_accept_offer(offer_sdp, &hub.candidate_ips(), local_port)?;
+    let (mut rtc, answer_sdp, primary_local_addr) = build_rtc_and_accept_offer(
+        offer_sdp,
+        &hub.candidate_ips(),
+        local_port,
+        hub.audio_enabled(),
+    )?;
 
     // Switch this viewer to WebRTC H.264 right away so the capture pipeline spins up H.264.
     viewer.set_transport(TransportMode::Webrtc);
@@ -76,15 +81,107 @@ fn sanitize_offer_sdp(offer_sdp: &str) -> String {
     out
 }
 
+/// Ensures the negotiated Opus `a=fmtp:` line advertises stereo playback (`stereo=1;sprop-stereo=1`),
+/// because Chrome/Android otherwise defaults to mono decoding even when stereo Opus frames are sent.
+fn ensure_opus_stereo_fmtp(sdp: &str) -> String {
+    let mut opus_pt: Option<String> = None;
+    for line in sdp.lines() {
+        let trimmed = line.trim_end_matches('\r');
+        if let Some(rest) = trimmed.strip_prefix("a=rtpmap:")
+            && let Some((pt, codec)) = rest.split_once(' ')
+            && codec.to_ascii_lowercase().starts_with("opus/48000")
+        {
+            opus_pt = Some(pt.to_string());
+            break;
+        }
+    }
+    let Some(pt) = opus_pt else {
+        return sdp.to_string();
+    };
+
+    let fmtp_prefix = format!("a=fmtp:{pt} ");
+    let mut found_fmtp = false;
+    let mut out = String::with_capacity(sdp.len() + 32);
+
+    for line in sdp.split_inclusive('\n') {
+        let has_crlf = line.ends_with("\r\n");
+        let eol = if has_crlf { "\r\n" } else { "\n" };
+        let trimmed = line.trim_end_matches(['\r', '\n']);
+
+        if let Some(params) = trimmed.strip_prefix(&fmtp_prefix) {
+            found_fmtp = true;
+            let mut tokens: Vec<String> = Vec::new();
+            let mut has_stereo = false;
+            let mut has_sprop_stereo = false;
+            for raw_tok in params.split(';') {
+                let tok = raw_tok.trim();
+                if tok.is_empty() {
+                    continue;
+                }
+                if tok.eq_ignore_ascii_case("stereo=1") {
+                    has_stereo = true;
+                    tokens.push(tok.to_string());
+                } else if tok.eq_ignore_ascii_case("stereo=0") {
+                    has_stereo = true;
+                    tokens.push("stereo=1".to_string());
+                } else if tok.eq_ignore_ascii_case("sprop-stereo=1") {
+                    has_sprop_stereo = true;
+                    tokens.push(tok.to_string());
+                } else if tok.eq_ignore_ascii_case("sprop-stereo=0") {
+                    has_sprop_stereo = true;
+                    tokens.push("sprop-stereo=1".to_string());
+                } else {
+                    tokens.push(tok.to_string());
+                }
+            }
+            if !has_stereo {
+                tokens.push("stereo=1".to_string());
+            }
+            if !has_sprop_stereo {
+                tokens.push("sprop-stereo=1".to_string());
+            }
+            out.push_str(&fmtp_prefix);
+            out.push_str(&tokens.join(";"));
+            out.push_str(eol);
+            continue;
+        }
+
+        out.push_str(line);
+    }
+
+    if !found_fmtp {
+        let rtpmap_prefix = format!("a=rtpmap:{pt} ");
+        let mut with_fmtp = String::with_capacity(out.len() + 64);
+        for line in out.split_inclusive('\n') {
+            let eol = if line.ends_with("\r\n") { "\r\n" } else { "\n" };
+            with_fmtp.push_str(line);
+            if line.trim_end_matches(['\r', '\n']).starts_with(&rtpmap_prefix) {
+                with_fmtp.push_str(&format!(
+                    "a=fmtp:{pt} minptime=10;useinbandfec=1;stereo=1;sprop-stereo=1{eol}"
+                ));
+            }
+        }
+        return with_fmtp;
+    }
+
+    out
+}
+
 fn build_rtc_and_accept_offer(
     offer_sdp: &str,
     candidate_ips: &[Ipv4Addr],
     local_port: u16,
+    audio_enabled: bool,
 ) -> Result<(Rtc, String, SocketAddr)> {
-    let mut rtc = Rtc::builder()
+    let mut builder = Rtc::builder()
         .clear_codecs()
         .enable_h264(true)
-        .build(Instant::now());
+        // Advertise playout-delay RTP extension so browsers minimize jitter buffer latency.
+        .set_extension(5, Extension::PlayoutDelay);
+    if audio_enabled {
+        builder = builder.enable_opus(true, false);
+    }
+    let mut rtc = builder.build(Instant::now());
 
     let mut primary_addr = SocketAddr::new(IpAddr::V4(Ipv4Addr::LOCALHOST), local_port);
     let mut added_ips: Vec<Ipv4Addr> = Vec::new();
@@ -117,12 +214,23 @@ fn build_rtc_and_accept_offer(
         .accept_offer(offer)
         .context("str0m failed to accept WebRTC SDP offer (ensure browser supports H.264)")?;
 
-    Ok((rtc, answer.to_sdp_string(), primary_addr))
+    let answer_sdp = if audio_enabled {
+        ensure_opus_stereo_fmtp(&answer.to_sdp_string())
+    } else {
+        answer.to_sdp_string()
+    };
+
+    debug!("WebRTC SDP answer:\n{answer_sdp}");
+
+    Ok((rtc, answer_sdp, primary_addr))
 }
 
 struct SessionState {
     video_mid: Option<Mid>,
     video_pt: Option<Pt>,
+    audio_mid: Option<Mid>,
+    audio_pt: Option<Pt>,
+    audio_rtp_ticks: Option<u64>,
     connected: bool,
     ever_connected: bool,
     need_keyframe: bool,
@@ -138,12 +246,16 @@ async fn run_webrtc_loop(
     viewer: ViewerHandle,
 ) {
     let mut h264_rx = hub.subscribe_h264();
+    let mut opus_rx = hub.subscribe_opus();
     let mut shutdown_rx = hub.subscribe_shutdown();
     let mut recv_buf = vec![0u8; 64 * 1024];
 
     let mut state = SessionState {
         video_mid: None,
         video_pt: None,
+        audio_mid: None,
+        audio_pt: None,
+        audio_rtp_ticks: None,
         connected: false,
         ever_connected: false,
         need_keyframe: true,
@@ -151,7 +263,15 @@ async fn run_webrtc_loop(
     };
     let stream_origin = Instant::now();
 
-    // Initial drain (processes MediaAdded from accept_offer).
+    // Prime str0m/ICE with an initial Timeout so `IceAgent::last_now` is initialized
+    // (is-0.12 returns `poll_timeout() == None` -> `not_happening()` until the first Timeout).
+    if let Err(err) = rtc.handle_input(Input::Timeout(Instant::now())) {
+        warn!("WebRTC initial timeout failed: {err}");
+        viewer.set_transport(TransportMode::Jpeg);
+        return;
+    }
+
+    // Initial drain (processes MediaAdded and starts ICE connectivity checks).
     let mut next_timeout = match drain_outputs(rtc, &udp, &hub, &mut state).await {
         Ok(t) => t,
         Err(err) => {
@@ -166,8 +286,10 @@ async fn run_webrtc_loop(
             break;
         }
 
-        let sleep_dur = next_timeout.saturating_duration_since(Instant::now());
-        let timer = tokio::time::sleep(sleep_dur.max(Duration::from_millis(1)));
+        let sleep_dur = next_timeout
+            .saturating_duration_since(Instant::now())
+            .clamp(Duration::from_millis(1), Duration::from_secs(1));
+        let timer = tokio::time::sleep(sleep_dur);
         tokio::pin!(timer);
 
         tokio::select! {
@@ -198,6 +320,11 @@ async fn run_webrtc_loop(
                             }
                             Err(_) => continue,
                         }
+                    }
+                    Err(err) if err.kind() == std::io::ErrorKind::ConnectionReset => {
+                        // Windows returns WSAECONNRESET (10054) when an earlier UDP probe to an
+                        // unreachable remote candidate (e.g. WSL/Docker adapter) triggers ICMP Port Unreachable.
+                        continue;
                     }
                     Err(err) => {
                         debug!("WebRTC UDP recv error: {err}");
@@ -234,14 +361,17 @@ async fn run_webrtc_loop(
                             });
                             if let Some(pt) = pt {
                                 state.video_pt = Some(pt);
-                                let now = Instant::now();
                                 let elapsed_us = frame
                                     .captured_at
                                     .saturating_duration_since(stream_origin)
                                     .as_micros() as u64;
                                 let rtp_ticks = elapsed_us.saturating_mul(90) / 1000;
                                 let mtime = MediaTime::from_90khz(rtp_ticks);
-                                if let Err(err) = writer.write(pt, now, mtime, frame.annex_b.to_vec()) {
+                                if let Err(err) = writer
+                                    // Zero playout delay prevents Chrome Android from dropping painted frames on SurfaceTexture.
+                                    .playout_delay(MediaTime::ZERO, MediaTime::ZERO)
+                                    .write(pt, frame.captured_at, mtime, Arc::clone(&frame.annex_b))
+                                {
                                     debug!("WebRTC writer.write failed: {err}");
                                 }
                             }
@@ -251,6 +381,64 @@ async fn run_webrtc_loop(
                         debug!(skipped, "WebRTC H.264 receiver lagged; requesting fresh IDR keyframe");
                         state.need_keyframe = true;
                         hub.request_keyframe();
+                        continue;
+                    }
+                    Err(broadcast::error::RecvError::Closed) => break,
+                }
+            }
+
+            pkt_res = opus_rx.recv(), if state.connected && state.audio_mid.is_some() => {
+                match pkt_res {
+                    Ok(pkt) => {
+                        if !viewer.is_audio_active() {
+                            state.audio_rtp_ticks = None;
+                            continue;
+                        }
+                        if let Some(mid) = state.audio_mid
+                            && let Some(writer) = rtc.writer(mid)
+                        {
+                            let pt = state.audio_pt.or_else(|| {
+                                writer
+                                    .payload_params()
+                                    .find(|p| p.spec().codec == Codec::Opus)
+                                    .map(|p| p.pt())
+                            });
+                            if let Some(pt) = pt {
+                                state.audio_pt = Some(pt);
+                                const AUDIO_DRIFT_REANCHOR_TICKS: u64 = 2880; // 60 ms at 48 kHz
+                                let wall_ticks = pkt
+                                    .captured_at
+                                    .saturating_duration_since(stream_origin)
+                                    .as_micros() as u64
+                                    * 48
+                                    / 1000;
+                                let ticks = match state.audio_rtp_ticks {
+                                    Some(prev) => {
+                                        let next = prev.saturating_add(u64::from(pkt.samples));
+                                        if pkt.is_resume {
+                                            // On resume after silence, re-anchor forward without ever going backwards.
+                                            wall_ticks.max(next)
+                                        } else if next.abs_diff(wall_ticks) > AUDIO_DRIFT_REANCHOR_TICKS {
+                                            // Keep RTP timestamps strictly monotonic even if wall-clock lags behind.
+                                            wall_ticks.max(prev.saturating_add(1))
+                                        } else {
+                                            next
+                                        }
+                                    }
+                                    None => wall_ticks,
+                                };
+                                state.audio_rtp_ticks = Some(ticks);
+                                let mtime = MediaTime::new(ticks, Frequency::FORTY_EIGHT_KHZ);
+                                // Do not force zero playout delay on audio; Wi-Fi needs a small jitter buffer.
+                                if let Err(err) = writer.write(pt, pkt.captured_at, mtime, Arc::clone(&pkt.data)) {
+                                    debug!("WebRTC audio writer.write failed: {err}");
+                                }
+                            }
+                        }
+                    }
+                    Err(broadcast::error::RecvError::Lagged(skipped)) => {
+                        debug!(skipped, "WebRTC Opus receiver lagged; re-anchoring audio timestamp");
+                        state.audio_rtp_ticks = None;
                         continue;
                     }
                     Err(broadcast::error::RecvError::Closed) => break,
@@ -283,9 +471,22 @@ async fn drain_outputs(
     hub: &Hub,
     state: &mut SessionState,
 ) -> Result<Instant> {
+    let mut immediate_timeouts = 0u32;
     loop {
         match rtc.poll_output().context("str0m poll_output failed")? {
-            Output::Timeout(instant) => return Ok(instant),
+            Output::Timeout(instant) => {
+                // str0m queues frames on writer.write() and packetizes them on the next
+                // Input::Timeout, returning already_happened(). Drive due timeouts inline
+                // so frames never stall on Windows' 15.6ms timer granularity.
+                let now = Instant::now();
+                if instant <= now && immediate_timeouts < 64 && rtc.is_alive() {
+                    immediate_timeouts += 1;
+                    rtc.handle_input(Input::Timeout(now))
+                        .context("str0m immediate timeout failed")?;
+                    continue;
+                }
+                return Ok(instant);
+            }
             Output::Transmit(tx) => {
                 if let Err(err) = udp.send_to(&tx.contents, tx.destination).await {
                     debug!(dest = %tx.destination, "WebRTC UDP send error: {err}");
@@ -313,9 +514,15 @@ async fn drain_outputs(
                     }
                 }
                 Event::MediaAdded(media) => {
-                    if media.kind == MediaKind::Video {
-                        state.video_mid = Some(media.mid);
-                        debug!(mid = ?media.mid, dir = ?media.direction, "WebRTC video track negotiated");
+                    match media.kind {
+                        MediaKind::Video => {
+                            state.video_mid = Some(media.mid);
+                            debug!(mid = ?media.mid, dir = ?media.direction, "WebRTC video track negotiated");
+                        }
+                        MediaKind::Audio => {
+                            state.audio_mid = Some(media.mid);
+                            debug!(mid = ?media.mid, dir = ?media.direction, "WebRTC audio track negotiated");
+                        }
                     }
                 }
                 Event::KeyframeRequest(_) => {
@@ -365,6 +572,7 @@ a=candidate:2 1 tcp 1518280447 192.168.1.15 9 typ host tcptype active generation
             sample_offer,
             &[Ipv4Addr::new(192, 168, 1, 42)],
             50000,
+            true,
         )
         .expect("must negotiate H.264 WebRTC answer even with mDNS .local candidates");
 
@@ -395,9 +603,13 @@ a=candidate:2 1 tcp 1518280447 192.168.1.15 9 typ host tcptype active generation
         let offer_sdp = offer.to_sdp_string();
 
         // Server: uses our exact production `build_rtc_and_accept_offer`
-        let (mut server, answer_sdp, _) =
-            build_rtc_and_accept_offer(&offer_sdp, &[Ipv4Addr::LOCALHOST], server_addr.port())
-                .expect("server accepts offer");
+        let (mut server, answer_sdp, _) = build_rtc_and_accept_offer(
+            &offer_sdp,
+            &[Ipv4Addr::LOCALHOST],
+            server_addr.port(),
+            true,
+        )
+        .expect("server accepts offer");
 
         let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
         client.sdp_api().accept_answer(pending, answer).unwrap();
@@ -461,5 +673,321 @@ a=candidate:2 1 tcp 1518280447 192.168.1.15 9 typ host tcptype active generation
 
         assert!(server_connected, "server WebRTC ICE+DTLS failed to connect");
         assert!(client_connected, "client WebRTC ICE+DTLS failed to connect");
+    }
+
+    #[test]
+    fn opus_fmtp_enforces_stereo_without_substring_collision() {
+        let sdp_sprop_only =
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 minptime=10;sprop-stereo=1\r\n";
+        let fixed = ensure_opus_stereo_fmtp(sdp_sprop_only);
+        let fmtp_line = fixed
+            .lines()
+            .find(|l| l.starts_with("a=fmtp:111 "))
+            .expect("fmtp line");
+        let params: Vec<&str> = fmtp_line
+            .trim_start_matches("a=fmtp:111 ")
+            .split(';')
+            .collect();
+        assert!(params.contains(&"stereo=1"), "must add stereo=1 even when sprop-stereo=1 exists: {fmtp_line}");
+        assert!(params.contains(&"sprop-stereo=1"));
+
+        let sdp_stereo_zero =
+            "v=0\r\nm=audio 9 UDP/TLS/RTP/SAVPF 111\r\na=rtpmap:111 opus/48000/2\r\na=fmtp:111 stereo=0;useinbandfec=1\r\n";
+        let fixed2 = ensure_opus_stereo_fmtp(sdp_stereo_zero);
+        assert!(!fixed2.contains("stereo=0"), "must replace stereo=0: {fixed2}");
+        assert!(fixed2.contains("stereo=1") && fixed2.contains("sprop-stereo=1"));
+    }
+
+    async fn connect_test_webrtc_peer(
+        with_audio: bool,
+    ) -> (
+        Arc<Hub>,
+        crate::server::hub::ViewerGuard,
+        Rtc,
+        UdpSocket,
+        SocketAddr,
+        Option<Mid>,
+        WebRtcSession,
+        String,
+    ) {
+        use crate::capture::CaptureTarget;
+        use crate::encode::PipelineConfig;
+        use crate::protocol::MonitorInfo;
+        use crate::server::hub::HubConfig;
+        use str0m::media::Direction;
+
+        let hub = Hub::new(HubConfig {
+            max_clients: 2,
+            initial_config: PipelineConfig {
+                max_width: 1280,
+                max_height: 720,
+                quality: 75,
+                max_fps: 60,
+            },
+            initial_target: CaptureTarget::Monitor(0),
+            initial_monitors: vec![MonitorInfo {
+                id: 0,
+                name: "Primary".into(),
+                width: 1920,
+                height: 1080,
+                is_primary: true,
+                rect: None,
+            }],
+            webrtc_enabled: true,
+            audio_enabled: true,
+            audio_config: crate::audio::AudioConfig::default(),
+            candidate_ips: vec![Ipv4Addr::LOCALHOST],
+            control_available: false,
+        });
+        let guard = hub
+            .try_acquire_viewer(IpAddr::V4(Ipv4Addr::LOCALHOST), "Test".into())
+            .unwrap();
+        if with_audio {
+            guard.set_audio(true).unwrap();
+        }
+
+        let client_udp = UdpSocket::bind("127.0.0.1:0").await.unwrap();
+        let client_addr = client_udp.local_addr().unwrap();
+
+        let mut builder = Rtc::builder().clear_codecs().enable_h264(true);
+        if with_audio {
+            builder = builder.enable_opus(true, false);
+        }
+        let mut client = builder.build(Instant::now());
+        client.add_local_candidate(Candidate::host(client_addr, "udp").unwrap());
+        let mut api = client.sdp_api();
+        let _video_mid = api.add_media(MediaKind::Video, Direction::RecvOnly, None, None, None);
+        let audio_mid = if with_audio {
+            Some(api.add_media(MediaKind::Audio, Direction::RecvOnly, None, None, None))
+        } else {
+            None
+        };
+        let (offer, pending) = api.apply().unwrap();
+
+        let (answer_sdp, session) =
+            start_webrtc_session(&offer.to_sdp_string(), Arc::clone(&hub), guard.handle())
+                .await
+                .unwrap();
+        let answer = str0m::change::SdpAnswer::from_sdp_string(&answer_sdp).unwrap();
+        client.sdp_api().accept_answer(pending, answer).unwrap();
+
+        let mut c_buf = vec![0u8; 64 * 1024];
+        let mut connected = false;
+        let deadline = Instant::now() + Duration::from_secs(3);
+        while !connected && Instant::now() < deadline {
+            loop {
+                match client.poll_output().unwrap() {
+                    Output::Timeout(_) => break,
+                    Output::Transmit(tx) => {
+                        client_udp.send_to(&tx.contents, tx.destination).await.unwrap();
+                    }
+                    Output::Event(Event::Connected) => connected = true,
+                    _ => {}
+                }
+            }
+            if connected {
+                break;
+            }
+            let tick = tokio::time::sleep(Duration::from_millis(5));
+            tokio::pin!(tick);
+            tokio::select! {
+                Ok((n, src)) = client_udp.recv_from(&mut c_buf) => {
+                    let pkt = Receive::new(Protocol::Udp, src, client_addr, &c_buf[..n]).unwrap();
+                    client.handle_input(Input::Receive(Instant::now(), pkt)).unwrap();
+                }
+                _ = &mut tick => {
+                    client.handle_input(Input::Timeout(Instant::now())).unwrap();
+                }
+            }
+        }
+        assert!(connected, "WebRTC test client failed to connect");
+
+        (hub, guard, client, client_udp, client_addr, audio_mid, session, answer_sdp)
+    }
+
+    #[tokio::test]
+    async fn webrtc_loop_delivers_60fps_without_timer_stalls_or_drops() {
+        use crate::encode::H264Frame;
+
+        // Real NVENC/SW encoded Annex-B IDR + P-frame fixtures
+        #[cfg(windows)]
+        let (idr_bytes, p_bytes): (Arc<[u8]>, Arc<[u8]>) = {
+            use crate::encode::h264_mf::MfH264Encoder;
+            let mut enc = MfH264Encoder::new(320, 180, 60, 1_500_000).unwrap();
+            let mut bgra = vec![0u8; 320 * 180 * 4];
+            let mut out = Vec::new();
+            let mut idr = None;
+            let mut p = None;
+            for i in 0..10u8 {
+                for (j, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                    px[0] = ((j % 251) as u8).wrapping_add(i.wrapping_mul(23));
+                    px[1] = 100;
+                    px[2] = 180;
+                    px[3] = 255;
+                }
+                if let Some(u) = enc.encode_bgra(&bgra, i == 0, &mut out).unwrap() {
+                    if u.is_keyframe && idr.is_none() {
+                        idr = Some(Arc::<[u8]>::from(out.as_slice()));
+                    } else if !u.is_keyframe && p.is_none() {
+                        p = Some(Arc::<[u8]>::from(out.as_slice()));
+                    }
+                }
+                if idr.is_some() && p.is_some() {
+                    break;
+                }
+            }
+            (idr.expect("idr"), p.expect("p-frame"))
+        };
+
+        let (hub, _guard, mut client, client_udp, client_addr, _, _session, _) =
+            connect_test_webrtc_peer(false).await;
+        let mut c_buf = vec![0u8; 64 * 1024];
+
+        // Publish 25 frames spaced ~16.67ms apart (60 fps) from a background OS thread
+        // so Windows timer granularity doesn't distort producer cadence.
+        let hub_prod = Arc::clone(&hub);
+        let sent_times = Arc::new(std::sync::Mutex::new(Vec::<Instant>::new()));
+        let sent_times_prod = Arc::clone(&sent_times);
+        let prod = std::thread::spawn(move || {
+            let start = Instant::now();
+            for i in 0..25u32 {
+                let target = start + Duration::from_nanos(u64::from(i) * 16_666_667);
+                while Instant::now() < target {
+                    std::hint::spin_loop();
+                }
+                let now = Instant::now();
+                sent_times_prod.lock().unwrap().push(now);
+                let frame = Arc::new(H264Frame {
+                    width: 320,
+                    height: 180,
+                    is_keyframe: i == 0,
+                    captured_at: now,
+                    annex_b: if i == 0 {
+                        Arc::clone(&idr_bytes)
+                    } else {
+                        Arc::clone(&p_bytes)
+                    },
+                });
+                hub_prod.publish_h264_frame(frame, 60.0);
+            }
+        });
+
+        let mut recv_times: Vec<Instant> = Vec::new();
+        let recv_deadline = Instant::now() + Duration::from_millis(1200);
+        while recv_times.len() < 25 && Instant::now() < recv_deadline {
+            let next_t = loop {
+                match client.poll_output().unwrap() {
+                    Output::Timeout(t) => break t,
+                    Output::Transmit(tx) => {
+                        client_udp.send_to(&tx.contents, tx.destination).await.unwrap();
+                    }
+                    Output::Event(Event::MediaData(_)) => {
+                        recv_times.push(Instant::now());
+                    }
+                    _ => {}
+                }
+            };
+            let wait = next_t
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            let tick = tokio::time::sleep(wait.max(Duration::from_millis(1)));
+            tokio::pin!(tick);
+            tokio::select! {
+                Ok((n, src)) = client_udp.recv_from(&mut c_buf) => {
+                    let pkt = Receive::new(Protocol::Udp, src, client_addr, &c_buf[..n]).unwrap();
+                    client.handle_input(Input::Receive(Instant::now(), pkt)).unwrap();
+                }
+                _ = &mut tick => {
+                    client.handle_input(Input::Timeout(Instant::now())).unwrap();
+                }
+            }
+        }
+        prod.join().unwrap();
+
+        let sent = sent_times.lock().unwrap();
+        let mut latencies_ms: Vec<f64> = Vec::new();
+        for (s, r) in sent.iter().zip(recv_times.iter()) {
+            latencies_ms.push(r.saturating_duration_since(*s).as_secs_f64() * 1000.0);
+        }
+        let mut gaps_ms: Vec<f64> = Vec::new();
+        for w in recv_times.windows(2) {
+            gaps_ms.push(w[1].saturating_duration_since(w[0]).as_secs_f64() * 1000.0);
+        }
+        let max_lat = latencies_ms.iter().copied().fold(0.0f64, f64::max);
+        let avg_lat = if latencies_ms.is_empty() {
+            0.0
+        } else {
+            latencies_ms.iter().sum::<f64>() / latencies_ms.len() as f64
+        };
+        let min_gap = gaps_ms.iter().copied().fold(f64::INFINITY, f64::min);
+        let max_gap = gaps_ms.iter().copied().fold(0.0f64, f64::max);
+        assert_eq!(recv_times.len(), 25, "must deliver all 25 frames without drops");
+        assert!(
+            max_lat < 5.0,
+            "local WebRTC transmit latency too high (timer stall): max={max_lat:.2}ms, avg={avg_lat:.2}ms"
+        );
+        assert!(
+            max_gap < 22.0 && min_gap > 10.0,
+            "local WebRTC frame cadence too jerky (bursting): min_gap={min_gap:.2}ms, max_gap={max_gap:.2}ms"
+        );
+    }
+
+    #[tokio::test]
+    async fn webrtc_dual_track_negotiates_stereo_opus_and_delivers_audio_packets() {
+        use crate::audio::INTERLEAVED_FRAME_LEN;
+        use crate::audio::opus::OpusFrameEncoder;
+
+        let (hub, _guard, mut client, client_udp, client_addr, audio_mid, _session, answer_sdp) =
+            connect_test_webrtc_peer(true).await;
+        let audio_mid = audio_mid.expect("audio mid negotiated");
+        let mut c_buf = vec![0u8; 64 * 1024];
+
+        assert!(answer_sdp.contains("opus/48000"), "answer must negotiate Opus");
+        assert!(answer_sdp.contains("stereo=1"), "answer must advertise stereo Opus");
+
+        // Publish 3 real Opus packets into Hub and assert client receives audio MediaData.
+        let mut enc = OpusFrameEncoder::new(96).unwrap();
+        let tone = vec![0.3f32; INTERLEAVED_FRAME_LEN];
+        for _ in 0..3 {
+            enc.push_samples(&tone, Instant::now(), |pkt| {
+                hub.publish_opus_packet(Arc::new(pkt));
+            })
+            .unwrap();
+            tokio::time::sleep(Duration::from_millis(20)).await;
+        }
+
+        let mut audio_packets_received = 0usize;
+        let recv_deadline = Instant::now() + Duration::from_secs(2);
+        while audio_packets_received < 3 && Instant::now() < recv_deadline {
+            let next_t = loop {
+                match client.poll_output().unwrap() {
+                    Output::Timeout(t) => break t,
+                    Output::Transmit(tx) => {
+                        client_udp.send_to(&tx.contents, tx.destination).await.unwrap();
+                    }
+                    Output::Event(Event::MediaData(data)) if data.mid == audio_mid => {
+                        assert!(!data.data.is_empty());
+                        audio_packets_received += 1;
+                    }
+                    _ => {}
+                }
+            };
+            let wait = next_t
+                .saturating_duration_since(Instant::now())
+                .min(Duration::from_millis(10));
+            let tick = tokio::time::sleep(wait.max(Duration::from_millis(1)));
+            tokio::pin!(tick);
+            tokio::select! {
+                Ok((n, src)) = client_udp.recv_from(&mut c_buf) => {
+                    let pkt = Receive::new(Protocol::Udp, src, client_addr, &c_buf[..n]).unwrap();
+                    client.handle_input(Input::Receive(Instant::now(), pkt)).unwrap();
+                }
+                _ = &mut tick => {
+                    client.handle_input(Input::Timeout(Instant::now())).unwrap();
+                }
+            }
+        }
+
+        assert_eq!(audio_packets_received, 3, "must deliver all 3 Opus audio packets over WebRTC");
     }
 }

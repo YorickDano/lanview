@@ -68,9 +68,31 @@ pub struct Cli {
     #[arg(long)]
     pub no_cursor: bool,
 
-    /// Enable remote mouse and keyboard control from connected mobile browsers (disabled by default)
+    /// Disable remote mouse and keyboard control completely (otherwise toggleable from phone)
     #[arg(long)]
+    pub no_control: bool,
+
+    /// Legacy compatibility flag (remote control is now allowed by default; use --no-control to disable)
+    #[arg(long, hide = true)]
     pub control: bool,
+
+    /// Disable PC-to-phone system audio streaming
+    #[arg(long)]
+    pub no_audio: bool,
+
+    /// Opus audio bitrate in kbps (32..=256)
+    #[arg(long, default_value_t = 96, value_parser = clap::value_parser!(u32).range(32..=256))]
+    pub audio_bitrate: u32,
+
+    /// Capture audio from a playback device whose name contains this substring (default: system default).
+    /// Note: WASAPI loopback captures post-mix audio, so muting the selected Windows speaker silences the stream;
+    /// pass a virtual or secondary playback device here to keep PC speakers muted independently.
+    #[arg(long)]
+    pub audio_device: Option<String>,
+
+    /// List available Windows audio playback endpoints and exit
+    #[arg(long)]
+    pub list_audio_devices: bool,
 
     /// Allow HTTP/WS requests from non-RFC1918 source IP addresses
     #[arg(long)]

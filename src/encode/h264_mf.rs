@@ -1,8 +1,10 @@
 use std::mem::ManuallyDrop;
+use std::time::Instant;
 
 use anyhow::{Context, Result, anyhow};
 use tracing::{debug, info, warn};
 use windows::Win32::Media::MediaFoundation::{
+    CODECAPI_AVEncCommonBufferSize, CODECAPI_AVEncCommonMaxBitRate,
     CODECAPI_AVEncCommonMeanBitRate, CODECAPI_AVEncCommonRateControlMode,
     CODECAPI_AVEncMPVDefaultBPictureCount, CODECAPI_AVEncMPVGOPSize,
     CODECAPI_AVEncVideoForceKeyFrame, CODECAPI_AVLowLatencyMode, ICodecAPI, IMFActivate,
@@ -61,7 +63,8 @@ pub struct MfH264Encoder {
     height: u32,
     fps: u32,
     bitrate_bps: u32,
-    frame_index: u64,
+    stream_start: Option<Instant>,
+    last_pts_100ns: i64,
     pending_need_input: bool,
     backend_kind: H264BackendKind,
     backend_name: String,
@@ -256,8 +259,20 @@ impl MfH264Encoder {
                     eAVEncCommonRateControlMode_CBR.0 as u32,
                 );
                 let _ = set_codec_u32(api, &CODECAPI_AVEncCommonMeanBitRate, bitrate_bps);
+                let _ = set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonMaxBitRate,
+                    bitrate_bps.saturating_mul(3) / 2,
+                );
+                // Tight 250ms VBV buffer avoids oversized IDR UDP bursts over Wi-Fi.
+                let _ = set_codec_u32(
+                    api,
+                    &CODECAPI_AVEncCommonBufferSize,
+                    (bitrate_bps / 4).max(150_000),
+                );
                 let _ = set_codec_u32(api, &CODECAPI_AVEncMPVDefaultBPictureCount, 0);
-                let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, (fps * 2).max(15));
+                // Long GOP (10s) avoids periodic Wi-Fi keyframe spikes; WebRTC PLI/FIR handles loss recovery.
+                let _ = set_codec_u32(api, &CODECAPI_AVEncMPVGOPSize, (fps * 10).max(60));
             }
 
             // Output type MUST be set before input type for Media Foundation encoders.
@@ -297,7 +312,8 @@ impl MfH264Encoder {
                 height,
                 fps,
                 bitrate_bps,
-                frame_index: 0,
+                stream_start: None,
+                last_pts_100ns: -1,
                 pending_need_input: false,
                 backend_kind,
                 backend_name,
@@ -342,12 +358,28 @@ impl MfH264Encoder {
                 let _ = set_codec_u32(api, &CODECAPI_AVEncVideoForceKeyFrame, 1);
             }
 
-            let sample = create_nv12_sample(
-                &self.nv12_buf,
-                self.frame_index,
-                self.fps,
-            )?;
-            self.frame_index = self.frame_index.wrapping_add(1);
+            const HNS_PER_SEC: i64 = 10_000_000;
+            const MIN_FRAME_STEP_HNS: i64 = 10_000; // 1 ms
+            const MAX_FRAME_DUR_HNS: i64 = 1_000_000; // 100 ms
+
+            let now = Instant::now();
+            let nominal_dur_100ns = HNS_PER_SEC / i64::from(self.fps.max(1));
+            let (pts_100ns, duration_100ns) = match self.stream_start {
+                None => {
+                    self.stream_start = Some(now);
+                    self.last_pts_100ns = 0;
+                    (0, nominal_dur_100ns)
+                }
+                Some(start) => {
+                    let elapsed_100ns = (now.duration_since(start).as_nanos() / 100) as i64;
+                    let pts = elapsed_100ns.max(self.last_pts_100ns + MIN_FRAME_STEP_HNS);
+                    let dur = (pts - self.last_pts_100ns).clamp(MIN_FRAME_STEP_HNS, MAX_FRAME_DUR_HNS);
+                    self.last_pts_100ns = pts;
+                    (pts, dur)
+                }
+            };
+
+            let sample = create_nv12_sample(&self.nv12_buf, pts_100ns, duration_100ns)?;
 
             if let Some(ref event_gen) = self.event_gen {
                 // Async MFT loop (hardware GPU): wait for NeedInput -> ProcessInput -> drain HaveOutput.
@@ -362,6 +394,7 @@ impl MfH264Encoder {
                         if ev_type == METransformNeedInput.0 as u32 {
                             break;
                         } else if ev_type == METransformHaveOutput.0 as u32 {
+                            self.scratch_au.clear();
                             pull_output_sample(
                                 &self.transform,
                                 self.provides_samples,
@@ -387,6 +420,8 @@ impl MfH264Encoder {
                         .context("async MFT GetEvent(wait HaveOutput) failed")?;
                     let ev_type = ev.GetType().context("IMFMediaEvent::GetType failed")?;
                     if ev_type == METransformHaveOutput.0 as u32 {
+                        // Clear before pulling so two frames are never concatenated into one RTP AU.
+                        self.scratch_au.clear();
                         pull_output_sample(
                             &self.transform,
                             self.provides_samples,
@@ -548,7 +583,7 @@ unsafe fn build_nv12_input_type(width: u32, height: u32, fps: u32) -> Result<IMF
     }
 }
 
-unsafe fn create_nv12_sample(nv12: &[u8], frame_index: u64, fps: u32) -> Result<IMFSample> {
+unsafe fn create_nv12_sample(nv12: &[u8], pts_100ns: i64, duration_100ns: i64) -> Result<IMFSample> {
     unsafe {
         let sample = MFCreateSample().context("MFCreateSample(in) failed")?;
         let buffer = MFCreateMemoryBuffer(nv12.len() as u32)
@@ -564,8 +599,6 @@ unsafe fn create_nv12_sample(nv12: &[u8], frame_index: u64, fps: u32) -> Result<
             .context("SetCurrentLength(in) failed")?;
         sample.AddBuffer(&buffer).context("AddBuffer(in) failed")?;
 
-        let duration_100ns = 10_000_000i64 / i64::from(fps.max(1));
-        let pts_100ns = (frame_index as i64).saturating_mul(duration_100ns);
         let _ = sample.SetSampleTime(pts_100ns);
         let _ = sample.SetSampleDuration(duration_100ns);
         Ok(sample)
@@ -740,7 +773,8 @@ mod tests {
         let mut bgra = vec![0u8; (width * height * 4) as usize];
         let mut out = Vec::new();
         let mut emitted = 0usize;
-        let mut saw_keyframe = false;
+        let mut saw_initial_kf = false;
+        let mut saw_forced_kf = false;
 
         for frame_idx in 0..8u8 {
             for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
@@ -759,13 +793,18 @@ mod tests {
                     "H.264 output must be Annex-B framed"
                 );
                 if unit.is_keyframe {
-                    saw_keyframe = true;
+                    if frame_idx < 5 {
+                        saw_initial_kf = true;
+                    } else {
+                        saw_forced_kf = true;
+                    }
                 }
             }
         }
 
         assert!(emitted >= 5, "expected encoded H.264 frames, got {emitted}");
-        assert!(saw_keyframe, "expected at least one IDR keyframe");
+        assert!(saw_initial_kf, "expected initial IDR keyframe");
+        assert!(saw_forced_kf, "expected forced IDR keyframe on frame 5+");
     }
 
     #[test]
@@ -774,5 +813,46 @@ mod tests {
         let mut nv12 = Vec::new();
         bgra_to_nv12(&bgra, 320, 180, &mut nv12);
         assert_eq!(nv12.len(), 320 * 180 * 3 / 2);
+    }
+
+    #[test]
+    fn mf_h264_emits_one_slice_per_access_unit() {
+        let width = 640u32;
+        let height = 360u32;
+        let mut enc = MfH264Encoder::new(width, height, 60, 2_500_000).unwrap();
+        let mut bgra = vec![0u8; (width * height * 4) as usize];
+        let mut out = Vec::new();
+        let mut emitted = 0usize;
+
+        for f in 0..12u8 {
+            for (i, px) in bgra.as_chunks_mut::<4>().0.iter_mut().enumerate() {
+                px[0] = ((i % 251) as u8).wrapping_add(f.wrapping_mul(13));
+                px[1] = (((i / width as usize) % 251) as u8).wrapping_add(f.wrapping_mul(7));
+                px[2] = 128;
+                px[3] = 255;
+            }
+            if enc.encode_bgra(&bgra, f == 0, &mut out).unwrap().is_some() {
+                emitted += 1;
+                let mut vcl_count = 0usize;
+                let mut i = 0;
+                while i + 4 <= out.len() {
+                    if out[i] == 0 && out[i + 1] == 0 && out[i + 2] == 0 && out[i + 3] == 1 {
+                        if i + 4 < out.len() && (1..=5).contains(&(out[i + 4] & 0x1F)) {
+                            vcl_count += 1;
+                        }
+                        i += 4;
+                    } else if out[i] == 0 && out[i + 1] == 0 && out[i + 2] == 1 {
+                        if i + 3 < out.len() && (1..=5).contains(&(out[i + 3] & 0x1F)) {
+                            vcl_count += 1;
+                        }
+                        i += 3;
+                    } else {
+                        i += 1;
+                    }
+                }
+                assert_eq!(vcl_count, 1, "each H.264 access unit must contain exactly one VCL slice");
+            }
+        }
+        assert!(emitted >= 10);
     }
 }

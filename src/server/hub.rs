@@ -1,11 +1,12 @@
 use std::net::{IpAddr, Ipv4Addr};
-use std::sync::atomic::{AtomicU8, AtomicU64, Ordering};
+use std::sync::atomic::{AtomicBool, AtomicU8, AtomicU64, Ordering};
 use std::sync::{Arc, Condvar, Mutex};
-use std::time::Instant;
+use std::time::{Duration, Instant};
 
 use tokio::sync::{broadcast, watch};
 use tracing::info;
 
+use crate::audio::{AudioConfig, OpusPacket};
 use crate::capture::CaptureTarget;
 use crate::encode::{EncodedFrame, H264Frame, PipelineConfig};
 use crate::input::{InputDispatcher, InputInjector, default_injector};
@@ -16,6 +17,7 @@ use crate::protocol::{
 
 const TRANSPORT_JPEG: u8 = 0;
 const TRANSPORT_WEBRTC: u8 = 1;
+const AUDIO_ERR_COOLDOWN: Duration = Duration::from_secs(5);
 
 #[derive(Debug, Clone)]
 pub struct CaptureDesiredState {
@@ -41,6 +43,20 @@ impl CaptureDesiredState {
 }
 
 #[derive(Debug, Clone)]
+pub struct AudioDesiredState {
+    pub listeners: usize,
+    pub host_muted: bool,
+    pub paused: bool,
+    pub shutdown: bool,
+}
+
+impl AudioDesiredState {
+    pub fn should_capture(&self) -> bool {
+        !self.shutdown && !self.paused && !self.host_muted && self.listeners > 0
+    }
+}
+
+#[derive(Debug, Clone)]
 pub struct StreamSnapshot {
     pub monitors: Vec<MonitorInfo>,
     pub active_monitor_id: usize,
@@ -61,16 +77,48 @@ pub enum InputDispatchResult {
     Ignored,
 }
 
+#[derive(Debug, Clone, Copy, PartialEq, Eq)]
+pub enum ControlToggleError {
+    LockedByHost,
+    BusyByOtherViewer,
+}
+
+#[derive(Debug, Clone)]
+pub struct HubConfig {
+    pub max_clients: usize,
+    pub initial_config: PipelineConfig,
+    pub initial_target: CaptureTarget,
+    pub initial_monitors: Vec<MonitorInfo>,
+    pub webrtc_enabled: bool,
+    pub audio_enabled: bool,
+    pub audio_config: AudioConfig,
+    pub candidate_ips: Vec<Ipv4Addr>,
+    pub control_available: bool,
+}
+
+struct ViewerState {
+    mode: AtomicU8,
+    audio_active: AtomicBool,
+    control_active: AtomicBool,
+}
+
 pub struct Hub {
     max_clients: usize,
     webrtc_enabled: bool,
+    audio_enabled: bool,
+    audio_config: AudioConfig,
+    control_available: bool,
     candidate_ips: Vec<Ipv4Addr>,
     desired: Mutex<CaptureDesiredState>,
     wake_cvar: Condvar,
+    audio_desired: Mutex<AudioDesiredState>,
+    audio_wake_cvar: Condvar,
+    last_audio_err: Mutex<Option<Instant>>,
     snapshot: Mutex<StreamSnapshot>,
     input: InputDispatcher,
     frame_tx: watch::Sender<Option<Arc<EncodedFrame>>>,
     h264_tx: broadcast::Sender<Arc<H264Frame>>,
+    opus_tx: broadcast::Sender<Arc<OpusPacket>>,
     control_tx: broadcast::Sender<ServerMessage>,
     kick_tx: watch::Sender<u64>,
     shutdown_tx: watch::Sender<bool>,
@@ -79,40 +127,25 @@ pub struct Hub {
 }
 
 impl Hub {
-    pub fn new(
-        max_clients: usize,
-        initial_config: PipelineConfig,
-        initial_target: CaptureTarget,
-        initial_monitors: Vec<MonitorInfo>,
-        webrtc_enabled: bool,
-        candidate_ips: Vec<Ipv4Addr>,
-        control_enabled: bool,
-    ) -> Arc<Self> {
-        Self::with_injector(
+    pub fn new(cfg: HubConfig) -> Arc<Self> {
+        Self::with_injector(cfg, default_injector())
+    }
+
+    pub fn with_injector(cfg: HubConfig, injector: Box<dyn InputInjector>) -> Arc<Self> {
+        let HubConfig {
             max_clients,
             initial_config,
             initial_target,
             initial_monitors,
             webrtc_enabled,
+            audio_enabled,
+            audio_config,
             candidate_ips,
-            control_enabled,
-            default_injector(),
-        )
-    }
-
-    #[allow(clippy::too_many_arguments)]
-    pub fn with_injector(
-        max_clients: usize,
-        initial_config: PipelineConfig,
-        initial_target: CaptureTarget,
-        initial_monitors: Vec<MonitorInfo>,
-        webrtc_enabled: bool,
-        candidate_ips: Vec<Ipv4Addr>,
-        control_enabled: bool,
-        injector: Box<dyn InputInjector>,
-    ) -> Arc<Self> {
+            control_available,
+        } = cfg;
+        let effective_audio = webrtc_enabled && audio_enabled;
         let window_mode = matches!(initial_target, CaptureTarget::Window(_));
-        let effective_control = control_enabled && !window_mode;
+        let effective_control = control_available && !window_mode;
         let active_monitor_id = match initial_target {
             CaptureTarget::Monitor(id) => id,
             CaptureTarget::Window(_) => 0,
@@ -131,6 +164,7 @@ impl Hub {
 
         let (frame_tx, _) = watch::channel(None);
         let (h264_tx, _) = broadcast::channel(16);
+        let (opus_tx, _) = broadcast::channel(64);
         let (control_tx, _) = broadcast::channel(64);
         let (kick_tx, _) = watch::channel(0u64);
         let (shutdown_tx, _) = watch::channel(false);
@@ -155,6 +189,9 @@ impl Hub {
         Arc::new(Self {
             max_clients: max_clients.max(1),
             webrtc_enabled,
+            audio_enabled: effective_audio,
+            audio_config,
+            control_available: effective_control,
             candidate_ips,
             desired: Mutex::new(CaptureDesiredState {
                 h264_viewers: 0,
@@ -168,6 +205,14 @@ impl Hub {
                 keyframe_version: 1,
             }),
             wake_cvar: Condvar::new(),
+            audio_desired: Mutex::new(AudioDesiredState {
+                listeners: 0,
+                host_muted: false,
+                paused: false,
+                shutdown: false,
+            }),
+            audio_wake_cvar: Condvar::new(),
+            last_audio_err: Mutex::new(None),
             snapshot: Mutex::new(StreamSnapshot {
                 monitors: initial_monitors,
                 active_monitor_id,
@@ -183,6 +228,7 @@ impl Hub {
             input: InputDispatcher::spawn(injector, Some(on_uipi_blocked)),
             frame_tx,
             h264_tx,
+            opus_tx,
             control_tx,
             kick_tx,
             shutdown_tx,
@@ -197,6 +243,18 @@ impl Hub {
 
     pub fn webrtc_enabled(&self) -> bool {
         self.webrtc_enabled
+    }
+
+    pub fn audio_enabled(&self) -> bool {
+        self.audio_enabled
+    }
+
+    pub fn audio_config(&self) -> AudioConfig {
+        self.audio_config.clone()
+    }
+
+    pub fn is_audio_muted(&self) -> bool {
+        self.audio_desired.lock().unwrap().host_muted
     }
 
     pub fn candidate_ips(&self) -> Vec<Ipv4Addr> {
@@ -230,12 +288,6 @@ impl Hub {
         self.wake_cvar.notify_all();
 
         let viewer_id = self.next_viewer_id.fetch_add(1, Ordering::SeqCst) + 1;
-        {
-            let mut snap = self.snapshot.lock().unwrap();
-            if snap.controller_viewer_id.is_none() {
-                snap.controller_viewer_id = Some(viewer_id);
-            }
-        }
 
         let short_ua = shorten_ua(&user_agent);
         println!(
@@ -244,19 +296,30 @@ impl Hub {
         );
         info!(%peer_ip, viewer_id, active, max = self.max_clients, "viewer connected");
 
-        let mode_atom = Arc::new(AtomicU8::new(encode_transport(initial_mode)));
+        let state = Arc::new(ViewerState {
+            mode: AtomicU8::new(encode_transport(initial_mode)),
+            audio_active: AtomicBool::new(false),
+            control_active: AtomicBool::new(false),
+        });
         Ok(ViewerGuard {
             hub: Arc::clone(self),
             viewer_id,
             peer_ip,
-            mode: mode_atom,
+            state,
         })
     }
 
-    fn switch_viewer_transport(&self, mode_atom: &AtomicU8, target: TransportMode) {
+    fn host_control_allowed(&self, snap: &StreamSnapshot) -> bool {
+        self.control_available && snap.control_enabled && !snap.window_mode
+    }
+
+    fn switch_viewer_transport(&self, state: &ViewerState, target: TransportMode) {
+        if target == TransportMode::Jpeg {
+            self.set_viewer_audio(state, false);
+        }
         let target_u8 = encode_transport(target);
         let mut st = self.desired.lock().unwrap();
-        let prev_u8 = mode_atom.swap(target_u8, Ordering::SeqCst);
+        let prev_u8 = state.mode.swap(target_u8, Ordering::SeqCst);
         if prev_u8 == target_u8 {
             return;
         }
@@ -272,22 +335,65 @@ impl Hub {
         self.wake_cvar.notify_all();
     }
 
-    fn release_viewer(&self, viewer_id: u64, peer_ip: IpAddr, mode_atom: &AtomicU8) {
-        let release_rect = {
-            let mut snap = self.snapshot.lock().unwrap();
-            if snap.controller_viewer_id == Some(viewer_id) {
-                snap.controller_viewer_id = None;
-                Some(active_monitor_rect(&snap))
-            } else {
-                None
-            }
-        };
-        if let Some(rect) = release_rect {
-            self.input.release_all(rect);
+    fn set_viewer_audio(&self, state: &ViewerState, enabled: bool) {
+        let effective = enabled && self.audio_enabled;
+        let mut ast = self.audio_desired.lock().unwrap();
+        let prev = state.audio_active.swap(effective, Ordering::SeqCst);
+        if prev == effective {
+            return;
         }
+        if effective {
+            ast.listeners += 1;
+        } else {
+            ast.listeners = ast.listeners.saturating_sub(1);
+        }
+        drop(ast);
+        self.audio_wake_cvar.notify_all();
+    }
+
+    fn set_viewer_control(
+        &self,
+        viewer_id: u64,
+        state: &ViewerState,
+        enabled: bool,
+    ) -> Result<(), ControlToggleError> {
+        if enabled {
+            let mut snap = self.snapshot.lock().unwrap();
+            if !self.host_control_allowed(&snap) {
+                state.control_active.store(false, Ordering::SeqCst);
+                return Err(ControlToggleError::LockedByHost);
+            }
+            if snap.controller_viewer_id.is_some() && snap.controller_viewer_id != Some(viewer_id) {
+                state.control_active.store(false, Ordering::SeqCst);
+                return Err(ControlToggleError::BusyByOtherViewer);
+            }
+            snap.controller_viewer_id = Some(viewer_id);
+            state.control_active.store(true, Ordering::SeqCst);
+            Ok(())
+        } else {
+            state.control_active.store(false, Ordering::SeqCst);
+            let release_rect = {
+                let mut snap = self.snapshot.lock().unwrap();
+                if snap.controller_viewer_id == Some(viewer_id) {
+                    snap.controller_viewer_id = None;
+                    Some(active_monitor_rect(&snap))
+                } else {
+                    None
+                }
+            };
+            if let Some(rect) = release_rect {
+                self.input.release_all(rect);
+            }
+            Ok(())
+        }
+    }
+
+    fn release_viewer(&self, viewer_id: u64, peer_ip: IpAddr, state: &ViewerState) {
+        self.set_viewer_audio(state, false);
+        let _ = self.set_viewer_control(viewer_id, state, false);
 
         let mut st = self.desired.lock().unwrap();
-        let cur = mode_atom.load(Ordering::SeqCst);
+        let cur = state.mode.load(Ordering::SeqCst);
         if cur == TRANSPORT_WEBRTC {
             st.h264_viewers = st.h264_viewers.saturating_sub(1);
         } else {
@@ -304,11 +410,19 @@ impl Hub {
         info!(%peer_ip, viewer_id, active, max = self.max_clients, "viewer disconnected");
     }
 
-    pub fn dispatch_input(&self, viewer_id: u64, event: InputEvent) -> InputDispatchResult {
+    pub fn dispatch_input(
+        &self,
+        viewer_id: u64,
+        viewer_control_active: bool,
+        event: InputEvent,
+    ) -> InputDispatchResult {
         let target_rect = {
             let mut snap = self.snapshot.lock().unwrap();
-            if !snap.control_enabled || snap.window_mode {
+            if !self.host_control_allowed(&snap) {
                 return InputDispatchResult::ReadOnly;
+            }
+            if !viewer_control_active {
+                return InputDispatchResult::Ignored;
             }
             if snap.host_state != HostState::Active {
                 return InputDispatchResult::Ignored;
@@ -327,11 +441,14 @@ impl Hub {
 
     pub fn is_control_enabled(&self) -> bool {
         let snap = self.snapshot.lock().unwrap();
-        snap.control_enabled && !snap.window_mode
+        self.host_control_allowed(&snap)
     }
 
-    /// Toggles remote input control (`c` hotkey). Returns `None` in `--window` mode.
+    /// Toggles remote input control (`c` hotkey). Returns `None` if disabled via `--no-control` or `--window`.
     pub fn toggle_control(&self) -> Option<bool> {
+        if !self.control_available {
+            return None;
+        }
         let (enabled, release_rect, meta) = {
             let mut snap = self.snapshot.lock().unwrap();
             if snap.window_mode {
@@ -367,6 +484,91 @@ impl Hub {
 
     pub fn subscribe_h264(&self) -> broadcast::Receiver<Arc<H264Frame>> {
         self.h264_tx.subscribe()
+    }
+
+    pub fn subscribe_opus(&self) -> broadcast::Receiver<Arc<OpusPacket>> {
+        self.opus_tx.subscribe()
+    }
+
+    pub fn publish_opus_packet(&self, packet: Arc<OpusPacket>) {
+        let _ = self.opus_tx.send(packet);
+    }
+
+    pub fn notify_audio_unavailable(&self, message: String) {
+        let now = Instant::now();
+        let should_send = {
+            let mut last = self.last_audio_err.lock().unwrap();
+            let ok = last
+                .map(|t| now.duration_since(t) >= AUDIO_ERR_COOLDOWN)
+                .unwrap_or(true);
+            if ok {
+                *last = Some(now);
+            }
+            ok
+        };
+        if should_send {
+            let _ = self.control_tx.send(ServerMessage::Error {
+                code: ErrorCode::AudioUnavailable,
+                message,
+            });
+        }
+    }
+
+    /// Toggles live host audio mute (`a` hotkey). Returns `None` if audio is disabled.
+    pub fn toggle_audio_mute(&self) -> Option<bool> {
+        if !self.audio_enabled {
+            return None;
+        }
+        let muted = {
+            let mut ast = self.audio_desired.lock().unwrap();
+            ast.host_muted = !ast.host_muted;
+            ast.host_muted
+        };
+        self.audio_wake_cvar.notify_all();
+        let _ = self.control_tx.send(self.stream_meta_message());
+        Some(muted)
+    }
+
+    pub fn wait_until_audio_active_or_shutdown(&self) -> AudioDesiredState {
+        let mut ast = self.audio_desired.lock().unwrap();
+        while !ast.should_capture() && !ast.shutdown {
+            ast = self.audio_wake_cvar.wait(ast).unwrap();
+        }
+        ast.clone()
+    }
+
+    pub fn wait_for_audio_change_timeout(&self, timeout: Duration) -> AudioDesiredState {
+        let ast = self.audio_desired.lock().unwrap();
+        let (ast, _) = self.audio_wake_cvar.wait_timeout(ast, timeout).unwrap();
+        ast.clone()
+    }
+
+    pub fn wake_audio_watchers(&self) {
+        self.audio_wake_cvar.notify_all();
+    }
+
+    pub fn sleep_audio_interruptible(&self, dur: Duration) {
+        let deadline = Instant::now() + dur;
+        let mut ast = self.audio_desired.lock().unwrap();
+        while !ast.shutdown && ast.should_capture() {
+            let now = Instant::now();
+            if now >= deadline {
+                break;
+            }
+            let (new_ast, res) = self
+                .audio_wake_cvar
+                .wait_timeout(ast, deadline - now)
+                .unwrap();
+            ast = new_ast;
+            if res.timed_out() {
+                break;
+            }
+        }
+    }
+
+    #[cfg(test)]
+    pub fn audio_desired_state(&self) -> AudioDesiredState {
+        self.audio_desired.lock().unwrap().clone()
     }
 
     pub fn subscribe_control(&self) -> broadcast::Receiver<ServerMessage> {
@@ -618,7 +820,12 @@ impl Hub {
         } else {
             self.set_host_status(HostState::Active, None);
         }
+        {
+            let mut ast = self.audio_desired.lock().unwrap();
+            ast.paused = paused;
+        }
         self.wake_cvar.notify_all();
+        self.audio_wake_cvar.notify_all();
         paused
     }
 
@@ -628,17 +835,23 @@ impl Hub {
         let next = self.kick_seq.fetch_add(1, Ordering::SeqCst) + 1;
         let _ = self.kick_tx.send(next);
         self.clear_cached_frame();
+        self.audio_wake_cvar.notify_all();
     }
 
-    /// Signals graceful shutdown across all WebSockets and the capture thread (`q` / Ctrl+C).
+    /// Signals graceful shutdown across all WebSockets and capture threads (`q` / Ctrl+C).
     pub fn trigger_shutdown(&self) {
         self.input.shutdown();
         {
             let mut st = self.desired.lock().unwrap();
             st.shutdown = true;
         }
+        {
+            let mut ast = self.audio_desired.lock().unwrap();
+            ast.shutdown = true;
+        }
         let _ = self.shutdown_tx.send(true);
         self.wake_cvar.notify_all();
+        self.audio_wake_cvar.notify_all();
     }
 
     pub fn is_shutdown(&self) -> bool {
@@ -663,7 +876,7 @@ impl Hub {
     }
 
     fn build_meta(&self, snap: &StreamSnapshot) -> ServerMessage {
-        let mode = if snap.control_enabled && !snap.window_mode {
+        let mode = if self.host_control_allowed(snap) {
             StreamMode::Control
         } else {
             StreamMode::ViewOnly
@@ -671,7 +884,10 @@ impl Hub {
         ServerMessage::StreamMeta {
             protocol_version: PROTOCOL_VERSION,
             mode,
+            control_available: self.control_available,
             webrtc_enabled: self.webrtc_enabled,
+            audio_enabled: self.audio_enabled,
+            audio_muted: self.is_audio_muted(),
             active_monitor_id: snap.active_monitor_id,
             width: snap.output_width,
             height: snap.output_height,
@@ -702,12 +918,16 @@ fn active_monitor_rect(snap: &StreamSnapshot) -> MonitorRect {
 #[derive(Clone)]
 pub struct ViewerHandle {
     hub: Arc<Hub>,
-    mode: Arc<AtomicU8>,
+    state: Arc<ViewerState>,
 }
 
 impl ViewerHandle {
     pub fn set_transport(&self, mode: TransportMode) {
-        self.hub.switch_viewer_transport(&self.mode, mode);
+        self.hub.switch_viewer_transport(&self.state, mode);
+    }
+
+    pub fn is_audio_active(&self) -> bool {
+        self.state.audio_active.load(Ordering::Relaxed)
     }
 }
 
@@ -715,7 +935,7 @@ pub struct ViewerGuard {
     hub: Arc<Hub>,
     viewer_id: u64,
     peer_ip: IpAddr,
-    mode: Arc<AtomicU8>,
+    state: Arc<ViewerState>,
 }
 
 impl ViewerGuard {
@@ -726,22 +946,49 @@ impl ViewerGuard {
     pub fn handle(&self) -> ViewerHandle {
         ViewerHandle {
             hub: Arc::clone(&self.hub),
-            mode: Arc::clone(&self.mode),
+            state: Arc::clone(&self.state),
         }
     }
 
     pub fn transport(&self) -> TransportMode {
-        decode_transport(self.mode.load(Ordering::SeqCst))
+        decode_transport(self.state.mode.load(Ordering::SeqCst))
     }
 
     pub fn set_transport(&self, mode: TransportMode) {
-        self.hub.switch_viewer_transport(&self.mode, mode);
+        self.hub.switch_viewer_transport(&self.state, mode);
+    }
+
+    pub fn is_audio_active(&self) -> bool {
+        self.state.audio_active.load(Ordering::Relaxed)
+    }
+
+    pub fn set_audio(&self, enabled: bool) -> Result<(), &'static str> {
+        if enabled {
+            if !self.hub.audio_enabled() {
+                return Err("Audio is disabled on the host");
+            }
+            if self.transport() != TransportMode::Webrtc {
+                return Err("Audio requires H.264 / WebRTC mode");
+            }
+        }
+        self.hub.set_viewer_audio(&self.state, enabled);
+        Ok(())
+    }
+
+    pub fn set_control(&self, enabled: bool) -> Result<(), ControlToggleError> {
+        self.hub
+            .set_viewer_control(self.viewer_id, &self.state, enabled)
+    }
+
+    pub fn is_control_active(&self) -> bool {
+        self.state.control_active.load(Ordering::Relaxed)
     }
 }
 
 impl Drop for ViewerGuard {
     fn drop(&mut self) {
-        self.hub.release_viewer(self.viewer_id, self.peer_ip, &self.mode);
+        self.hub
+            .release_viewer(self.viewer_id, self.peer_ip, &self.state);
     }
 }
 
@@ -792,32 +1039,36 @@ mod tests {
         }
     }
 
-    fn test_hub_with_control(max_clients: usize, control_enabled: bool) -> Arc<Hub> {
+    fn test_hub_with_control(max_clients: usize, control_available: bool) -> Arc<Hub> {
         Hub::with_injector(
-            max_clients,
-            PipelineConfig {
-                max_width: 1920,
-                max_height: 720,
-                quality: 75,
-                max_fps: 60,
+            HubConfig {
+                max_clients,
+                initial_config: PipelineConfig {
+                    max_width: 1920,
+                    max_height: 720,
+                    quality: 75,
+                    max_fps: 60,
+                },
+                initial_target: CaptureTarget::Monitor(0),
+                initial_monitors: vec![MonitorInfo {
+                    id: 0,
+                    name: "Primary".into(),
+                    width: 1920,
+                    height: 1080,
+                    is_primary: true,
+                    rect: Some(MonitorRect {
+                        left: 0,
+                        top: 0,
+                        right: 1920,
+                        bottom: 1080,
+                    }),
+                }],
+                webrtc_enabled: true,
+                audio_enabled: true,
+                audio_config: AudioConfig::default(),
+                candidate_ips: vec![Ipv4Addr::new(192, 168, 1, 42)],
+                control_available,
             },
-            CaptureTarget::Monitor(0),
-            vec![MonitorInfo {
-                id: 0,
-                name: "Primary".into(),
-                width: 1920,
-                height: 1080,
-                is_primary: true,
-                rect: Some(MonitorRect {
-                    left: 0,
-                    top: 0,
-                    right: 1920,
-                    bottom: 1080,
-                }),
-            }],
-            true,
-            vec![Ipv4Addr::new(192, 168, 1, 42)],
-            control_enabled,
             Box::new(NullInjector),
         )
     }
@@ -828,7 +1079,7 @@ mod tests {
 
     #[test]
     fn control_gate_enforces_exclusive_controller_and_live_toggle() {
-        let hub = test_hub_with_control(2, false);
+        let hub = test_hub_with_control(2, true);
         let ip1 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 15));
         let ip2 = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 16));
 
@@ -841,34 +1092,52 @@ mod tests {
             y: Some(0.5),
         };
 
-        // View-only by default -> rejected
+        // Clients start with local control OFF until toggled ON from the phone.
         assert_eq!(
-            hub.dispatch_input(g1.id(), click.clone()),
-            InputDispatchResult::ReadOnly
-        );
-
-        // Toggle control ON -> g1 owns lock, g2 ignored
-        assert_eq!(hub.toggle_control(), Some(true));
-        assert_eq!(
-            hub.dispatch_input(g1.id(), click.clone()),
-            InputDispatchResult::Dispatched
-        );
-        assert_eq!(
-            hub.dispatch_input(g2.id(), click.clone()),
+            hub.dispatch_input(g1.id(), g1.is_control_active(), click.clone()),
             InputDispatchResult::Ignored
         );
 
-        // Dropping g1 transfers control to g2 on next input
-        drop(g1);
+        // g1 turns control ON -> claims exclusive controller lock; g2 rejected with BusyByOtherViewer.
+        assert_eq!(g1.set_control(true), Ok(()));
         assert_eq!(
-            hub.dispatch_input(g2.id(), click.clone()),
+            g2.set_control(true),
+            Err(ControlToggleError::BusyByOtherViewer)
+        );
+        assert!(!g2.is_control_active());
+        assert_eq!(
+            hub.dispatch_input(g1.id(), g1.is_control_active(), click.clone()),
+            InputDispatchResult::Dispatched
+        );
+        assert_eq!(
+            hub.dispatch_input(g2.id(), g2.is_control_active(), click.clone()),
+            InputDispatchResult::Ignored
+        );
+
+        // Host lock via `c` hotkey blocks input with ReadOnly.
+        assert_eq!(hub.toggle_control(), Some(false));
+        assert_eq!(
+            g2.set_control(true),
+            Err(ControlToggleError::LockedByHost)
+        );
+        assert_eq!(
+            hub.dispatch_input(g1.id(), g1.is_control_active(), click.clone()),
+            InputDispatchResult::ReadOnly
+        );
+        assert_eq!(hub.toggle_control(), Some(true));
+
+        // Dropping g1 frees the controller slot so g2 can enable control.
+        drop(g1);
+        assert_eq!(g2.set_control(true), Ok(()));
+        assert_eq!(
+            hub.dispatch_input(g2.id(), g2.is_control_active(), click.clone()),
             InputDispatchResult::Dispatched
         );
 
-        // Pause blocks input
+        // Pause blocks input.
         hub.toggle_pause();
         assert_eq!(
-            hub.dispatch_input(g2.id(), click),
+            hub.dispatch_input(g2.id(), g2.is_control_active(), click),
             InputDispatchResult::Ignored
         );
     }
@@ -924,5 +1193,64 @@ mod tests {
         assert_eq!(hub.desired_state().jpeg_viewers, 0);
 
         assert!(hub.try_acquire_viewer(ip, "Android".into()).is_ok());
+    }
+
+    #[test]
+    fn audio_listener_lifecycle_suspends_on_mute_fallback_pause_and_drop() {
+        let hub = test_hub(2);
+        let ip = IpAddr::V4(Ipv4Addr::new(192, 168, 1, 20));
+
+        assert!(!hub.audio_desired_state().should_capture());
+
+        let guard = hub.try_acquire_viewer(ip, "Android".into()).unwrap();
+        // Viewers connect muted by default so WASAPI stays idle.
+        assert!(!hub.audio_desired_state().should_capture());
+        assert_eq!(hub.audio_desired_state().listeners, 0);
+
+        assert_eq!(guard.set_audio(true), Ok(()));
+        assert!(hub.audio_desired_state().should_capture());
+        assert_eq!(hub.audio_desired_state().listeners, 1);
+
+        // Explicit client mute decrements listeners immediately.
+        assert_eq!(guard.set_audio(false), Ok(()));
+        assert!(!hub.audio_desired_state().should_capture());
+        assert_eq!(hub.audio_desired_state().listeners, 0);
+        assert_eq!(guard.set_audio(true), Ok(()));
+        assert_eq!(hub.audio_desired_state().listeners, 1);
+
+        // Host mute suspends capture without losing listener count.
+        assert_eq!(hub.toggle_audio_mute(), Some(true));
+        assert!(!hub.audio_desired_state().should_capture());
+        assert_eq!(hub.toggle_audio_mute(), Some(false));
+        assert!(hub.audio_desired_state().should_capture());
+
+        // Host pause suspends audio capture too.
+        assert!(hub.toggle_pause());
+        assert!(!hub.audio_desired_state().should_capture());
+        assert!(!hub.toggle_pause());
+        assert!(hub.audio_desired_state().should_capture());
+
+        // Switching to JPEG clears viewer audio subscription and rejects SetAudio(true).
+        guard.set_transport(TransportMode::Jpeg);
+        assert!(!hub.audio_desired_state().should_capture());
+        assert_eq!(hub.audio_desired_state().listeners, 0);
+        assert!(guard.set_audio(true).is_err());
+
+        // Re-enabling WebRTC + audio, then dropping guard releases cleanly.
+        guard.set_transport(TransportMode::Webrtc);
+        assert_eq!(guard.set_audio(true), Ok(()));
+        assert_eq!(hub.audio_desired_state().listeners, 1);
+        drop(guard);
+        assert!(!hub.audio_desired_state().should_capture());
+        assert_eq!(hub.audio_desired_state().listeners, 0);
+
+        // Shutdown wakes audio waiters cleanly.
+        let hub_wait = Arc::clone(&hub);
+        let waiter = std::thread::spawn(move || hub_wait.wait_until_audio_active_or_shutdown());
+        std::thread::sleep(Duration::from_millis(15));
+        hub.trigger_shutdown();
+        let st = waiter.join().expect("audio waiter woke on shutdown");
+        assert!(st.shutdown);
+        assert!(!st.should_capture());
     }
 }
